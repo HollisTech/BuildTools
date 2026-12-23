@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  C3 fixture: this directory must hold BOTH an MSBuild project and a Cargo.toml, so
+  that "Cargo.toml was added to the discovery list" is observed (the resolved path
+  differs per -buildSystem) instead of inferred from a directory that only ever
+  contained one file. This is not a buildable MSBuild project and is never built.
+-->
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{00000000-0000-0000-0000-0000000000C3}</ProjectGuid>
+    <RootNamespace>buildtest-rust-discovery</RootNamespace>
+  </PropertyGroup>
+</Project>

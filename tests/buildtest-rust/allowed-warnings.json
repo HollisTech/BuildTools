@@ -1,0 +1,11 @@
+{
+    "allowedWarnings": [
+        "warning: unused variable: buildtest_fixture_warning",
+        "warning: .buildtest-rust. \\(bin \"buildtest-rust\"\\) generated 1 warning",
+        "warning: user-defined alias .wdk. is shadowing an external subcommand",
+        "= note: this was previously accepted but will become a hard error"
+    ]
+}
+
+
+

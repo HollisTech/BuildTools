@@ -301,11 +301,32 @@ function filterWarnings {
         }
     }
     $output = @()
+    $blockAllowed = $false
     foreach ($line in Get-Content $warningFile) {
+        <#
+        A rustc diagnostic is a block, not a line: the header starts at column 0
+        and its continuation lines are indented (` --> src/main.rs:1:1`,
+        `  = note: ...`). A cargo warnings log therefore cannot be filtered line
+        by line the way MSBuild's WarningsOnly log can, or one allow-listed
+        warning becomes three unfilterable lines and fails the build. So a line
+        that continues an already-allowed block is allowed with it. Every
+        column-0 line is still judged on its own, which is exactly the previous
+        behaviour for the MSBuild path.
+        #>
+        $indented = ($line -match '^\s') -and ($line.Trim().Length -gt 0)
+        if ($indented -and $blockAllowed) {
+            continue
+        }
+        $allowed = $false
         if (!$regex) {
             $output += $line
         } elseif ($line -notMatch $regex ) {
             $output += $line
+        } else {
+            $allowed = $true
+        }
+        if (!$indented) {
+            $blockAllowed = $allowed
         }
     }
     return $output
@@ -558,6 +579,305 @@ function doBuild
     #>
     $lines = @($jobErrors | ForEach-Object { "$_" }) + $jobOutput
     $lines -split "`n"  
+}
+
+#=====================================================================
+# cargo build support (PLAN.md §2.5, D12)
+#
+# A build system is supported when a project can be driven with it and all
+# nine contract elements C1-C9 hold. The MSBuild path is the reference; this
+# is the cargo path. It is deliberately small - one function that runs cargo
+# under the same return contract as doBuild, one that reads the version file,
+# and the dispatch in build.ps1. Nothing inside doBuild changes.
+#=====================================================================
+
+<#
+.SYNOPSIS
+    Read M.m.p out of an inc/version.props file.
+
+.DESCRIPTION
+    inc/version.props is the committed, hand-edited version authority - it is
+    what htsCommon.props:12-13 imports for the MSBuild path. The cargo path
+    reads the same file rather than carrying a second copy of the number, so a
+    future 1.1.0 stamps 1.1.0 on both builds.
+
+    Returns a hashtable with verMajor/verMinor/verRev (as strings, the form
+    versionfiles.ps1 takes), or $null when the file is absent or carries no
+    verMajor - in which case the caller keeps the 1/0/0 defaults, exactly as
+    htsCommon.props:29-37 does.
+
+.PARAMETER versionPropsFile
+    Full path to version.props.
+
+.EXAMPLE
+    $v = readVersionProps -versionPropsFile "C:\src\inc\version.props"
+#>
+function readVersionProps {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $versionPropsFile)
+
+    if (!(Test-Path $versionPropsFile -PathType Leaf)) {
+        log "no version props at $versionPropsFile, keeping the default version"
+        return $null
+    }
+    [xml] $props = Get-Content $versionPropsFile -Raw
+    $group = $props.Project.PropertyGroup
+    if ($null -eq $group) {
+        log "version props $versionPropsFile carries no PropertyGroup"
+        return $null
+    }
+    # one PropertyGroup arrives as an XmlElement, several as an array; take the
+    # first that carries verMajor, which is the shape versionfiles.ps1 writes.
+    foreach ($g in @($group)) {
+        if ($null -ne $g.verMajor) {
+            $version = @{
+                verMajor = "$($g.verMajor)"
+                verMinor = "$($g.verMinor)"
+                verRev   = "$($g.verRev)"
+            }
+            log "version props $versionPropsFile says $($version.verMajor).$($version.verMinor).$($version.verRev)"
+            return $version
+        }
+    }
+    log "version props $versionPropsFile carries no verMajor"
+    return $null
+}
+
+<#
+.SYNOPSIS
+    Build a cargo project with the same contract as doBuild.
+
+.DESCRIPTION
+    Runs `cargo wdk build` / `cargo wdk clean` for one configuration and
+    platform and produces the three log artefacts the MSBuild path produces
+    from the same single captured stream:
+      <log>      everything cargo wrote, stdout and stderr, plus the command
+      <errlog>   the diagnostic blocks that start 'error' at column 0
+      <warnlog>  the diagnostic blocks that start 'warning' at column 0
+    The diagnostic blocks are what filterWarnings consumes, which is what makes
+    C5 ("one warning policy") true rather than a parallel policy.
+
+    Returns the output lines; the last line is the exit code, which is
+    doBuild's return contract.
+
+.PARAMETER config
+    The framework configuration: Release or Debug (translated, not passed
+    through - cargo has no 'debug' profile, it has 'dev').
+
+.PARAMETER platform
+    The framework platform: x64 or ARM64 (translated to cargo-wdk's
+    --target-arch amd64|arm64).
+
+.PARAMETER target
+    Build, Rebuild (clean then build) or Clean.
+
+.PARAMETER projectPath
+    The directory holding Cargo.toml; cargo runs here.
+
+.PARAMETER log
+    Full path of the captured-stream log.
+
+.PARAMETER errlog
+    Full path of the error-diagnostics log.
+
+.PARAMETER warnlog
+    Full path of the warning-diagnostics log.
+
+.PARAMETER stampinfVersion
+    M.m.p.<n>, exported as STAMPINF_VERSION for the build, because stampinf
+    reads the variable itself when cargo-wdk passes no -v. Empty means "do not
+    set it", which is the n = 0 case (§2.4).
+
+.PARAMETER cargoArgs
+    Extra arguments appended to `cargo wdk build` (-buildArgs).
+
+.PARAMETER stageRoot
+    Where bin/<configuration>/<platform>/<name>/ is created. The framework
+    passes the project root; the cargo-wdk package folder is copied there so
+    the output layout is one layout for both build systems (C8).
+
+.EXAMPLE
+    $lines = doCargoBuild -config Release -platform x64 -target Build `
+        -projectPath .\rust -log ... -errlog ... -warnlog ... `
+        -stampinfVersion 1.0.0.84 -stageRoot .
+    $exitCode = $lines[-1]
+#>
+function doCargoBuild
+{
+    param(
+        [string]$config,
+        [string]$platform,
+        [string]$target,
+        [string]$projectPath,
+        [string]$log,
+        [string]$errlog,
+        [string]$warnlog,
+        [string]$stampinfVersion = "",
+        [string[]]$cargoArgs = @(),
+        [string]$stageRoot = $null,
+        # C2: exported as LIBCLANG_PATH for the build, because wdk-sys and
+        # htsvsp-abi run bindgen and bindgen aborts without it. build.ps1 has
+        # already validated the path exists.
+        [string]$libclangPath = ""
+    )
+
+    # C1: the vocabulary mapping, in one place. Anything outside the table is
+    # refused by build.ps1 before reaching here; these throws are the backstop
+    # so a future caller cannot silently build the wrong thing.
+    switch ($config) {
+        "Release" { $profile = "release" }
+        "Debug" { $profile = "dev" }
+        default { throw "unsupported configuration '$config': cargo has release and dev" }
+    }
+    switch ($platform) {
+        "x64" { $arch = "amd64" }
+        "ARM64" { $arch = "arm64" }
+        default { throw "unsupported platform '$platform': wdk-build has amd64 and arm64" }
+    }
+
+    $commands = @()
+    if ($target -eq "Clean" -or $target -eq "Rebuild") {
+        $commands += , @("wdk", "clean")
+    }
+    if ($target -eq "Build" -or $target -eq "Rebuild") {
+        $commands += , (@("wdk", "build", "--target-arch", $arch, "--profile", $profile) + @($cargoArgs))
+    }
+
+    # C4: cleared per run, never appended to. The main log is created even when
+    # the very first command fails, so a failed run always has a log to read and
+    # never leaves a previous run's log reading as success (C6).
+    foreach ($stale in @($log, $errlog, $warnlog)) {
+        if (Test-Path $stale) {
+            Remove-Item $stale -Force
+        }
+    }
+    $null = New-Item -ItemType File -Path $log -Force
+
+    $outFile = Join-Path ([System.IO.Path]::GetTempPath()) ("htscargo-out-" + [System.Guid]::NewGuid().ToString("N") + ".log")
+    $errFile = Join-Path ([System.IO.Path]::GetTempPath()) ("htscargo-err-" + [System.Guid]::NewGuid().ToString("N") + ".log")
+    $savedStampinf = $env:STAMPINF_VERSION
+    $savedLibclang = $env:LIBCLANG_PATH
+    $ecode = 0
+    $stderrAll = ""
+    try {
+        foreach ($cmd in $commands) {
+            $line = "cargo " + ($cmd -join " ")
+            log "$line"
+            Add-Content -Path $log -Value "`$ $line"
+            if ($libclangPath) {
+                $env:LIBCLANG_PATH = $libclangPath
+                Add-Content -Path $log -Value "`$ LIBCLANG_PATH=$libclangPath"
+            }
+            if ($stampinfVersion) {
+                $env:STAMPINF_VERSION = $stampinfVersion
+                Add-Content -Path $log -Value "`$ STAMPINF_VERSION=$stampinfVersion"
+            } else {
+                Remove-Item Env:\STAMPINF_VERSION -ErrorAction SilentlyContinue
+            }
+            foreach ($tmp in @($outFile, $errFile)) {
+                if (Test-Path $tmp) { Remove-Item $tmp -Force }
+            }
+            $proc = Start-Process -FilePath "cargo" -ArgumentList $cmd -WorkingDirectory $projectPath `
+                -RedirectStandardOutput $outFile -RedirectStandardError $errFile -NoNewWindow -Wait -PassThru
+            $ecode = $proc.ExitCode
+            $stdout = ""
+            $stderr = ""
+            if (Test-Path $outFile) { $stdout = (Get-Content $outFile -Raw) }
+            if (Test-Path $errFile) { $stderr = (Get-Content $errFile -Raw) }
+            if ($stdout) { Add-Content -Path $log -Value $stdout.TrimEnd() }
+            if ($stderr) {
+                Add-Content -Path $log -Value $stderr.TrimEnd()
+                $stderrAll += $stderr + "`n"
+            }
+            Add-Content -Path $log -Value "`$ exit code $ecode"
+            if ($ecode -ne 0) {
+                break
+            }
+        }
+    }
+    finally {
+        if ($null -eq $savedStampinf) {
+            Remove-Item Env:\STAMPINF_VERSION -ErrorAction SilentlyContinue
+        } else {
+            $env:STAMPINF_VERSION = $savedStampinf
+        }
+        if ($null -eq $savedLibclang) {
+            Remove-Item Env:\LIBCLANG_PATH -ErrorAction SilentlyContinue
+        } else {
+            $env:LIBCLANG_PATH = $savedLibclang
+        }
+        foreach ($tmp in @($outFile, $errFile)) {
+            if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    # C4/C5: one captured stream, split into the same three artefacts the
+    # MSBuild path writes. Only a diagnostic header at column 0 starts a block
+    # and only its indented continuation lines belong to it, so cargo-wdk's
+    # INFO/ERROR narration is not mistaken for a compiler diagnostic.
+    $warnLines = @()
+    $errLines = @()
+    $state = $null
+    foreach ($l in ($stderrAll -split "`r?`n")) {
+        if ($l.Trim().Length -eq 0) {
+            # blank lines are noise in a diagnostics log, and filterWarnings
+            # reads every line of it
+            continue
+        }
+        if ($l -match '^(warning|error)(\[\w+\])?:') {
+            $state = $Matches[1].ToLowerInvariant()
+        } elseif ($l -notmatch '^\s') {
+            $state = $null
+        }
+        if ($state -eq 'warning') { $warnLines += $l }
+        elseif ($state -eq 'error') { $errLines += $l }
+    }
+    if ($warnLines.Count) { Set-Content -Path $warnlog -Value $warnLines }
+    if ($errLines.Count) { Set-Content -Path $errlog -Value $errLines }
+
+    # C8: one output layout. The package folder cargo-wdk wrote is staged into
+    # bin/<Configuration>/<Platform>/<name>/, the layout CI archives and the
+    # symbol store reads, and the staged path is logged so a reader can assert
+    # on the path that exists rather than infer it.
+    $staged = $null
+    if ($ecode -eq 0 -and $target -ne "Clean") {
+        $searchRoots = @()
+        $workspaceTarget = Join-Path $projectPath "target"
+        if (Test-Path $workspaceTarget) { $searchRoots += $workspaceTarget }
+        foreach ($crateTarget in @(Get-ChildItem -Path $projectPath -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne 'target' } |
+                ForEach-Object { Join-Path $_.FullName "target" } |
+                Where-Object { Test-Path $_ })) {
+            $searchRoots += $crateTarget
+        }
+        $packages = @()
+        foreach ($searchRoot in $searchRoots) {
+            $packages += @(Get-ChildItem -Path $searchRoot -Directory -Recurse -Depth 3 -Filter "*_package" -ErrorAction SilentlyContinue)
+        }
+        $package = @($packages | Sort-Object LastWriteTime | Select-Object -Last 1)
+        if ($package.Count -eq 0) {
+            log "ERROR no cargo package folder ('*_package') found under $projectPath"
+            Add-Content -Path $log -Value "ERROR no cargo package folder ('*_package') found under $projectPath"
+            $ecode = 1
+        } else {
+            $name = $package[0].Name -replace '_package$', ''
+            $stageDir = Join-Path $stageRoot (Join-Path "bin" (Join-Path $config (Join-Path $platform $name)))
+            if (Test-Path $stageDir) {
+                Remove-Item $stageDir -Recurse -Force
+            }
+            $null = New-Item -ItemType Directory -Path $stageDir -Force
+            Copy-Item -Path (Join-Path $package[0].FullName "*") -Destination $stageDir -Recurse -Force
+            $staged = (Convert-Path $stageDir)
+            $msg = "staged $($package[0].Name) to $staged"
+            log $msg
+            Add-Content -Path $log -Value $msg
+        }
+    }
+
+    $lines = @(Get-Content -Path $log -ErrorAction SilentlyContinue)
+    $lines += "$ecode"
+    return $lines
 }
 
 #=====================================================================
@@ -1626,6 +1946,8 @@ Export-ModuleMember -function getDvlExe
 Export-ModuleMember -function Invoke-CmdScript
 Export-ModuleMember -function getVsCmdScripts
 Export-ModuleMember -function doBuild
+Export-ModuleMember -function doCargoBuild
+Export-ModuleMember -function readVersionProps
 Export-ModuleMember -function log
 Export-ModuleMember -function buildNumber
 Export-ModuleMember -function headSha

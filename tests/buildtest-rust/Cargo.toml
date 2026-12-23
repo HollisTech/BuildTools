@@ -1,0 +1,17 @@
+[package]
+name = "buildtest-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+# This fixture is deliberately NOT a WDK project: no WDK, no bindgen, no cargo-wdk
+# dependency. It impersonates `cargo wdk` through the alias in .cargo/config.toml so
+# that build.ps1's cargo contract (C1-C9) can be asserted hermetically, in CI, with
+# nothing installed beyond the Rust toolchain. The WDK half of the contract - a real
+# package built, packaged, infverif'd and installed - is the consuming project's gate
+# (PLAN.md M0b), not this fixture's. See docs/build.md, "Rust (cargo) builds".
+
+[[bin]]
+name = "buildtest-rust"
+path = "src/main.rs"

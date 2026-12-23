@@ -1,0 +1,9 @@
+# fixture build products and records - never source
+/target
+/bin
+/logs
+/inc/ntverp.h
+/inc/buildnumber.props
+/inc/version.h
+/argv-record.txt
+/stampinf-record.txt

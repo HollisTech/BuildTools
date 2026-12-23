@@ -672,6 +672,85 @@ If not specified, NuGet packages will be restored if a packages.config file is f
 | Required: | false |
 
 
+### `-buildSystem`
+
+
+Which build system drives the project: `cargo`, `msbuild`, or - when it is not
+given at all - the one the directory unambiguously implies.
+
+When `-buildSystem` is omitted, an MSBuild project (`*.sln`, `*.proj`,
+`*.vcxproj`, `*.csproj`) in `-projectPath` means msbuild, and a directory with
+no MSBuild project at all but a `Cargo.toml` means cargo; the run logs
+`build system: cargo (inferred: ...)` so an inferred build is never silent. A
+directory holding **both** kinds of project stays msbuild unless
+`-buildSystem cargo` is passed, so a mixed tree is never resolved by directory
+order. Naming the build system always wins, including `-buildSystem msbuild` in
+a Rust-only directory, which is refused rather than quietly switched.
+
+
+| | |
+|---|---|
+| Type: | String |
+| DefaultValue: | msbuild (or the inferred build system, see above) |
+| ParameterValue: | msbuild, cargo |
+| PipelineInput: | false |
+| Position: | named |
+| Required: | false |
+
+
+`cargo` builds a Rust driver package with `cargo wdk`. The framework's
+parameters keep their meaning and are translated, not passed through:
+`-configurations Release|Debug` becomes `--profile release|dev`,
+`-platforms x64|ARM64` becomes `--target-arch amd64|arm64`, and `-target
+Build|Rebuild|Clean` becomes `cargo wdk build`, `cargo wdk clean`, or
+clean-then-build. Concepts cargo does not have are refused by name - with a
+non-zero exit and no cargo invocation - rather than silently ignored:
+`-properties`, a non-default `-toolset`, `-platforms x86|Win32`, and
+`-codeql`/`-dvl`. See "Rust (cargo) builds" below for the full contract.
+
+### `-buildArgs`
+
+
+Extra arguments appended to `cargo wdk build`, for example `--locked`.
+
+
+| | |
+|---|---|
+| Type: | String[] |
+| DefaultValue: | none |
+| ParameterValue: | any `cargo wdk build` flag |
+| PipelineInput: | false |
+| Position: | named |
+| Required: | false |
+
+
+This is the cargo path's escape hatch, because `-properties` is an MSBuild
+concept and is refused. cargo-wdk rejects flags it does not know, so a typo
+fails the build instead of being dropped.
+
+### `-libclangPath`
+
+
+The path to libclang, for the Rust path's bindgen step.
+
+
+| | |
+|---|---|
+| Type: | String |
+| DefaultValue: | none |
+| ParameterValue: | a directory holding libclang.dll, or the dll |
+| PipelineInput: | false |
+| Position: | named |
+| Required: | false |
+
+
+When specified it is validated before cargo runs, so a wrong path fails with a
+message naming this parameter instead of surfacing as a bindgen panic
+(`Unable to find libclang: "couldn't find any valid shared libraries matching:
+['clang.dll', 'libclang.dll']..."`), and it is then exported as `LIBCLANG_PATH`
+for the build itself. When it is not specified, `LIBCLANG_PATH` is left exactly
+as the environment set it. The C++ path does not need it.
+
 ### `-help`
 
 
@@ -687,4 +766,55 @@ Switch to display detailed help for this script.
 | Position: | named |
 | Required: | false |
 
+
+## Rust (cargo) builds
+
+`-buildSystem cargo` gives a Rust project the same nine-element contract the
+MSBuild path gives a Visual Studio project. This is the definition of
+"supports Rust builds": every row is checkable, and
+[tests/test-rust.ps1](tests/test-rust.ps1) asserts one row per element against
+[tests/buildtest-rust](tests/buildtest-rust).
+
+| # | Contract element | cargo path |
+|---|---|---|
+| **C1** | **One vocabulary** | `-configurations` -> `--profile` (`Release`->`release`, `Debug`->`dev`), `-platforms` -> `--target-arch` (`x64`->`amd64`, `ARM64`->`arm64`), `-target` -> `cargo wdk build|clean`. Refused by name: `-properties`, a non-default `-toolset`, `-platforms x86|Win32`, an unknown `-configurations`/`-target`. |
+| **C2** | **Environment is resolved, not assumed** | No Visual Studio environment at all; the toolchain is pinned in the project's `rust-toolchain.toml`. `-libclangPath` is validated up front and exported as `LIBCLANG_PATH`, because `wdk-sys` and `htsvsp-abi` run bindgen and bindgen aborts without libclang. |
+| **C3** | **Project identification** | `Cargo.toml` joins the discovery list, and the file is chosen by `-buildSystem`, so a directory holding both a `.vcxproj` and a `Cargo.toml` resolves per build system rather than per directory order. When `-buildSystem` is omitted, a directory with no MSBuild project and a `Cargo.toml` is built as cargo and the run says `build system: cargo (inferred: ...)`; a mixed directory stays msbuild. |
+| **C4** | **The same log artefacts** | `<target>_<config>_<platform>.log` (the captured stream, stdout and stderr, plus the command line), `..._errors.log` and `..._warnings.log` (the diagnostic blocks), all cleared per run. |
+| **C5** | **One warning policy** | The same `allowed-warnings.json`, read by the same `filterWarnings`, decides whether an unexpected warning fails the build. |
+| **C6** | **One exit contract** | The cargo exit code is the script's exit code, and a failed run leaves no log that reads as success. |
+| **C7** | **Version inputs come from the framework, once** | The same `$buildNumber` -> the same `versionfiles.ps1` -> the same `inc/ntverp.h`, and `STAMPINF_VERSION=M.m.p.<n>` for stampinf. With `n = 0` no `STAMPINF_VERSION` is exported, and cargo-wdk clock-stamps the INF. |
+| **C8** | **One output layout** | The `*_package` folder cargo-wdk writes is staged into `bin/<Configuration>/<Platform>/<name>/`, and the staged path is logged. |
+| **C9** | **Analysis is real or refused** | `-codeql` and `-dvl` are refused with a named error: the CodeQL C/C++ extractor cannot see Rust and cargo-wdk offers no hook to hand it a build, so the analysis would report clean on nothing. |
+
+Deliberately **not** covered, each with a home elsewhere: CAB creation and the
+symbol store stay MSBuild `AfterTargets` hooks until a Rust package needs them;
+`cargo test` stays a CI step, as the gtest run is today; ARM64 is a **build-only**
+gate - `-platforms all` builds `x64` then `ARM64`, both staged, but ARM64 is
+never run against a device and carries no support claim (R20).
+
+**What the fixture does not prove.** `tests/buildtest-rust` is a plain crate -
+no WDK, no bindgen, no `cargo-wdk` dependency - which impersonates `cargo wdk`
+through a cargo alias, so the whole contract is testable on a CI runner with
+nothing installed but the Rust toolchain. The other half of the contract - a
+real UMDF package built, packaged, `infverif`'d, signed and installed - cannot
+run there and is the consuming project's own gate.
+
+**Example.**
+
+```powershell
+# a Rust driver workspace, Release/x64, through the framework:
+.\BuildTools\build.ps1 -buildSystem cargo -configurations Release -platforms x64 -buildNumber 84
+
+# clean rebuild:
+.\BuildTools\build.ps1 -buildSystem cargo -target Rebuild
+
+# refused, by name, before anything runs:
+.\BuildTools\build.ps1 -buildSystem cargo -codeql
+# ERROR: -codeql and -dvl are refused with -buildSystem cargo: ...
+```
+
+Run the contract test directly with `./tests/test-rust.ps1`; it prints one line
+per assertion, writes `tests/cargo-contract-results.json`, and exits non-zero if
+any row fails.
 

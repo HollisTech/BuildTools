@@ -1,0 +1,8 @@
+# The fixture impersonates cargo-wdk. build.ps1 always invokes
+#   cargo wdk build --target-arch <arch> --profile <profile>
+# (and `cargo wdk clean`), so aliasing `wdk` onto `cargo run` makes the fixture's
+# own binary receive exactly that argument vector, unchanged. That is what lets the
+# test assert the framework's vocabulary mapping (C1) by reading what the build tool
+# was actually handed, rather than asserting on the framework's intent.
+[alias]
+wdk = "run --quiet --"
