@@ -191,6 +191,43 @@
     findings are reported but informational, because the driver query suites
     contain checks that can report false positives.
 
+.PARAMETER buildSystem
+    Which build system drives the project: "msbuild" or "cargo". When it is not
+    specified, the directory decides, and only when the answer is unambiguous:
+    an MSBuild project (*.sln/*.proj/*.vcxproj/*.csproj) means msbuild,
+    historical behaviour, and no MSBuild project at all but a Cargo.toml means
+    cargo. A directory holding both stays msbuild unless -buildSystem cargo is
+    passed, so a mixed tree never resolves by directory order. The inference is
+    printed as "build system: cargo (inferred: ...)", so a run never builds a
+    project it did not name without saying so.
+
+    "msbuild" is the historical behaviour and is unchanged. "cargo" builds a
+    Rust project with `cargo wdk`: -configurations maps to --profile
+    (Release|Debug -> release|dev), -platforms maps to --target-arch
+    (x64|ARM64 -> amd64|arm64), and -target maps to `cargo wdk build`,
+    `cargo wdk clean`, or clean-then-build. Concepts cargo does not have are
+    refused by name rather than ignored: -properties, a non-default -toolset,
+    -platforms x86|Win32, and -codeql/-dvl. The version files come from the
+    same versionfiles.ps1 the MSBuild path uses, the same three log files are
+    written, and the package cargo-wdk produces is staged into
+    bin/<configuration>/<platform>/<name>/.
+
+    See docs/build.md, "Rust (cargo) builds", for the C1-C9 contract.
+
+.PARAMETER buildArgs
+    Extra arguments appended to `cargo wdk build`, for example
+    -buildArgs "--locked". This is the cargo path's escape hatch; -properties
+    is the MSBuild equivalent and is refused in cargo mode. cargo-wdk rejects
+    flags it does not know, so a typo fails the build rather than being
+    silently dropped.
+
+.PARAMETER libclangPath
+    The path to libclang (a directory holding libclang.dll, or the dll
+    itself), for the Rust path's bindgen step. When specified it is validated
+    before cargo runs, so a wrong path fails with a message naming this
+    parameter instead of as a bindgen panic. When not specified, LIBCLANG_PATH
+    is left exactly as the environment set it.
+
 .PARAMETER help
     Switch to display detailed help for this script.
 
@@ -306,15 +343,94 @@ param(
     [switch]$dvl,
     # fail the build when codeql reports any result.
     [switch]$codeqlFailOnResults,
+    # which build system drives the project: "msbuild", "cargo", or neither and
+    # let the directory decide when the answer is unambiguous (see the
+    # build-system resolution below).
+    [ValidateSet("msbuild","cargo")]
+    [string]$buildSystem="msbuild",
+    # extra arguments appended to 'cargo wdk build'.
+    [string[]]$buildArgs=@(),
+    # the path to libclang (dir or dll), validated before cargo runs.
+    [string]$libclangPath=$null,
     # invoke help for this script.
     [switch]$help
 )
 Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 
+<#
+    Whether the caller named the build system, as opposed to taking the default.
+    -buildSystem (or the same key in -jsonFile) counts as naming it; the default
+    does not, and only then may the directory decide (C3, below).
+#>
+$buildSystemSpecified = $PSBoundParameters.ContainsKey('buildSystem')
+
 $root = $PSScriptRoot
 $buildModule = "$root\buildFuncs.psm1"
 Import-Module -Name $buildModule -Force
+
+<#
+    A refused run: the reason is named on stdout and the exit code is non-zero.
+    A deliberate refusal is control flow, not an exception, so it must not fall
+    through to the catch block and print a stack dump - C1, C2 and C9 of the
+    cargo contract are all refusals (§2.5.1).
+#>
+function exit-refused {
+    param([Parameter(Mandatory = $true)][string]$Message)
+    Write-Output "ERROR: $Message"
+    exit 1
+}
+
+<#
+    C1/C2/C9: the cargo path refuses, by name, everything it does not
+    implement, before anything is resolved or built. A refused run exits
+    non-zero without invoking cargo, so it can never read as a successful
+    build of nothing.
+
+    It is a function rather than an inline block because the build system can be
+    inferred after the projectPath is resolved (below), and an inferred cargo
+    run has to be refused exactly as an explicit one is - otherwise
+    "-properties a=b" would slip through a default invocation.
+#>
+function Assert-CargoParameters {
+    param(
+        [string[]]$Properties,
+        [string]$Toolset,
+        [string[]]$Platforms,
+        [string[]]$Configurations,
+        [string]$Target,
+        [bool]$CodeQl,
+        [bool]$Dvl,
+        [string]$Libclang
+    )
+    if (@($Properties).Count) {
+        exit-refused "-properties is an MSBuild concept and is not supported with -buildSystem cargo. Use -buildArgs for cargo flags."
+    }
+    if ($Toolset -ne 'EWDK') {
+        exit-refused "-toolset $Toolset is an MSBuild concept and is not supported with -buildSystem cargo. The Rust toolchain is pinned in rust/rust-toolchain.toml; see docs/build.md."
+    }
+    foreach ($p in @($Platforms)) {
+        if ("$p" -notin @('x64','ARM64','all')) {
+            exit-refused "-platforms $p is not supported with -buildSystem cargo: wdk-build has no $p target, and skipping it silently would report a build of nothing. Use x64, ARM64 or all."
+        }
+    }
+    foreach ($c in @($Configurations)) {
+        if ("$c" -notin @('Release','Debug','all')) {
+            exit-refused "-configurations $c is not supported with -buildSystem cargo. Use Release, Debug or all."
+        }
+    }
+    if ("$Target" -notin @('Build','Rebuild','Clean')) {
+        exit-refused "-target $Target is not supported with -buildSystem cargo. Use Build, Rebuild or Clean."
+    }
+    if ($CodeQl -or $Dvl) {
+        exit-refused "-codeql and -dvl are refused with -buildSystem cargo: the CodeQL C/C++ extractor cannot see Rust, and cargo-wdk offers no hook to hand it a build, so the analysis would report clean on nothing. See docs/build.md, 'Rust (cargo) builds'."
+    }
+    if (-not [string]::IsNullOrEmpty($Libclang)) {
+        if (!(Test-Path $Libclang)) {
+            exit-refused "-libclangPath: '$Libclang' does not exist. Point it at the directory holding libclang.dll (or at the dll), because bindgen aborts without it."
+        }
+    }
+}
 
 try
 {
@@ -322,6 +438,12 @@ try
         get-help $PSCommandPath -Detailed
         exit 1
     }
+    <#
+    The cargo refusals and the build-system inference both need the resolved
+    projectPath, so they run after it (Assert-CargoParameters and the resolution
+    block below), not here. An inferred cargo run is refused exactly like an
+    explicit one.
+    #>
     if ($jsonFile) {
         if (!(test-path $jsonFile -PathType Leaf)) {
             Write-Error "JSON file: $jsonFile invalid."
@@ -333,12 +455,20 @@ try
         foreach ($key in  $ParameterList.Keys) {
             if ($params.PSobject.Properties[$key]) {                
                 $val = $params.$key
+                if ($key -eq 'buildSystem') { $buildSystemSpecified = $true }
                 $var = Get-Variable -Name $key 
                 $var.value =$val
                 log "setting $($var.name) to $val from JSON file"
             } 
         }
     }
+    <#
+    -properties is refused in cargo mode, but the framework itself appends
+    htsToolsDir/projectRootPath to $properties for the MSBuild path just below.
+    The refusal must look at what the caller passed, not at what the framework
+    adds, so the caller's list is copied here first.
+    #>
+    $callerProperties = @($properties)
     if (-not [string]::IsNullOrEmpty($projectRootPath)) {
         if ([string]::IsNullOrEmpty($htsToolsPath)) {
             $htsToolsPath = "$projectRootPath/BuildTools"
@@ -364,14 +494,68 @@ try
         exit 1
     }
     $projectPath = Convert-Path $projectPath
+
+    <#
+    C3: build-system resolution, then the cargo refusals, in that order.
+    -buildSystem wins whenever it was given. When it was not, the directory
+    decides, but only when the answer is unambiguous:
+
+      * an MSBuild project is present            -> msbuild (historical)
+      * no MSBuild project, a Cargo.toml is there -> cargo, logged as inferred
+      * both, or neither                          -> msbuild; a mixed directory
+        still has to say -buildSystem cargo, and the discovery below names what
+        is missing.
+
+    An inferred cargo run goes through Assert-CargoParameters exactly like an
+    explicit one, so no refusal can be bypassed by not naming the build system.
+    #>
+    $buildSystemOrigin = "specified"
+    if (-not $buildSystemSpecified -and !$projectName) {
+        $msbuildProjects = @(get-childitem "$projectPath\*" -Include "*.sln","*.proj","*.vcxproj","*.csproj" -ErrorAction SilentlyContinue)
+        if ($msbuildProjects.Count -eq 0) {
+            if ((Test-Path "$projectPath\Cargo.toml") -or (Test-Path "$projectPath\rust\Cargo.toml")) {
+                $buildSystem = "cargo"
+                $buildSystemOrigin = "inferred"
+                log "no MSBuild project in $projectPath and a Cargo.toml is there: assuming -buildSystem cargo"
+            }
+        }
+    }
+    if ($buildSystem -eq 'cargo') {
+        Assert-CargoParameters -Properties $callerProperties -Toolset $toolset -Platforms $platforms `
+            -Configurations $configurations -Target $target -CodeQl $codeql.IsPresent `
+            -Dvl $dvl.IsPresent -Libclang $libclangPath
+    }
     if (Test-Path -path $projectPath -PathType Container) {
         if (!$projectName) {
-            # if not set, find the first msbuild target in projectPath
-            $proj = @(get-childitem  $projectPath\* -Include "*.sln","*.proj","*.vcxproj","*.csproj")
-            if ($proj.Count) {
-                $projectName = $proj[0].Name
+            <#
+            C3: project identification. Cargo.toml joins the discovery list, and
+            the file is chosen by -buildSystem rather than by directory order,
+            because a directory can legitimately hold both a .vcxproj and a
+            Cargo.toml (tests/buildtest-rust does). When -buildSystem was not
+            given, only a directory with no MSBuild project at all is read as
+            cargo (resolution above); a mixed directory stays msbuild, so the
+            fixture still proves the choice is observed rather than guessed.
+            #>
+            if ($buildSystem -eq 'cargo') {
+                if (!(Test-Path "$projectPath\Cargo.toml") -and (Test-Path "$projectPath\rust\Cargo.toml")) {
+                    # rust/Cargo.toml is the default target when the root was
+                    # given but points at the repository rather than the workspace.
+                    $projectPath = "$projectPath\rust"
+                }
+                if (Test-Path "$projectPath\Cargo.toml") {
+                    $projectName = "Cargo.toml"
+                } else {
+                    Write-Error "No Cargo.toml found in $projectPath."
+                    exit 1
+                }
             } else {
-                Write-Error "No msbuild projects found in $projectPath."
+                # if not set, find the first msbuild target in projectPath
+                $proj = @(get-childitem  $projectPath\* -Include "*.sln","*.proj","*.vcxproj","*.csproj")
+                if ($proj.Count) {
+                    $projectName = $proj[0].Name
+                } else {
+                    Write-Error "No msbuild projects found in $projectPath."
+                }
             }
         }    
     }
@@ -402,28 +586,45 @@ try
     }
     $logDir = Convert-path  $logDir
     log "Building $projectPath\$projectName with logging to: $logDir"
+    if ($buildSystemOrigin -eq 'inferred') {
+        log "build system: cargo (inferred: no MSBuild project in the directory; pass -buildSystem to choose explicitly)"
+    } else {
+        log "build system: $buildSystem"
+    }
 
     if ("$($configurations[0])" -eq "all") {
         $configurations = @("Release", "Debug")
     } 
 
     if ("$($platforms[0])" -eq "all") {
-        $platforms = @()
-        $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|Win32' -SimpleMatch
-        if ($match) {
-            $platforms += "Win32"
-        }
-        $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|x86' -SimpleMatch
-        if ($match) {
-            $platforms += "x86"
-        }
-        $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|x64' -SimpleMatch
-        if ($match) {
-            $platforms += "x64"
-        }
-        $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|ARM64' -SimpleMatch
-        if ($match) {
-            $platforms += "ARM64"
+        if ($buildSystem -eq 'cargo') {
+            <#
+            -platforms all means every architecture cargo-wdk targets: x64 and
+            ARM64, x64 first so the platform CI builds is also the first to
+            fail. ARM64 is a build-only gate (R20) - that is a reason not to
+            test it, not a reason to build one architecture while reporting
+            "all". Mark approved building ARM64 without a test run on
+            2026-12-23 (t_c796236c review).
+            #>
+            $platforms = @("x64","ARM64")
+        } else {
+            $platforms = @()
+            $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|Win32' -SimpleMatch
+            if ($match) {
+                $platforms += "Win32"
+            }
+            $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|x86' -SimpleMatch
+            if ($match) {
+                $platforms += "x86"
+            }
+            $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|x64' -SimpleMatch
+            if ($match) {
+                $platforms += "x64"
+            }
+            $match = Get-Content "$projectPath\$projectName" | Select-String -Pattern '|ARM64' -SimpleMatch
+            if ($match) {
+                $platforms += "ARM64"
+            }
         }
     }
 
@@ -447,6 +648,60 @@ try
         log "No build number specified, using $buildNumber"
     } else {
         log "Using specified build number: $buildNumber"
+    }
+
+    <#
+    C7: version inputs come from the framework, once. The MSBuild path gets
+    M.m.p from inc/version.props through htsCommon.props and inc/ntverp.h from
+    the VersionFiles target. The cargo path has no MSBuild target to run, so
+    this script runs the same versionfiles.ps1 - once, before any
+    configuration is built - and exports STAMPINF_VERSION for stampinf. Nothing
+    in rust/ re-derives the number, and there is no .ps1 in rust/ (§2.4).
+    #>
+    $stampinfVersion = ""
+    $cargoStageRoot = $projectPath
+    if ($buildSystem -eq 'cargo') {
+        $incCandidates = @(Join-Path $projectPath 'inc')
+        $parent = Split-Path $projectPath -Parent
+        if (![string]::IsNullOrEmpty($parent)) {
+            $incCandidates += (Join-Path $parent 'inc')
+        }
+        if (-not [string]::IsNullOrEmpty($projectRootPath)) {
+            $incCandidates += (Join-Path $projectRootPath 'inc')
+        }
+        $incPath = $null
+        foreach ($candidate in $incCandidates) {
+            if ((Test-Path (Join-Path $candidate 'version.props')) -or (Test-Path (Join-Path $candidate 'ntverp.h'))) {
+                $incPath = $candidate
+                break
+            }
+        }
+        if (-not $incPath) {
+            $incPath = $incCandidates[0]
+        }
+        $version = readVersionProps -versionPropsFile (Join-Path $incPath 'version.props')
+        if ($null -ne $version) {
+            $versionArgs = $version
+        } else {
+            # htsCommon.props:29-37's defaults: the parameters carry them, so a
+            # missing version.props keeps stamping 1.0.0 rather than failing.
+            $versionArgs = @{ verMajor = "1"; verMinor = "0"; verRev = "0" }
+        }
+        log "version files: incPath $incPath version $($versionArgs.verMajor).$($versionArgs.verMinor).$($versionArgs.verRev) build number $buildNumber"
+        & "$root\versionfiles.ps1" -incPath $incPath -BuildNumber $buildNumber `
+            -verMajor $versionArgs.verMajor -verMinor $versionArgs.verMinor -verRev $versionArgs.verRev
+        if ($buildNumber -ne 0) {
+            # stampinf only stamps DriverVer when a version is given; cargo-wdk
+            # passes no -v and stampinf reads this variable itself (§2.4).
+            $stampinfVersion = "$($versionArgs.verMajor).$($versionArgs.verMinor).$($versionArgs.verRev).$buildNumber"
+            log "STAMPINF_VERSION=$stampinfVersion"
+        } else {
+            log "build number 0: no STAMPINF_VERSION, cargo-wdk clock-stamps the INF"
+        }
+        if ([string]::IsNullOrEmpty($projectRootPath) -and (Split-Path $projectPath -Leaf) -eq 'rust') {
+            # rust/ is the workspace; the repository root is where bin/ lives.
+            $cargoStageRoot = $parent
+        }
     }
 
     if ($codeql -and -not $PSBoundParameters.ContainsKey('target')) {
@@ -543,7 +798,7 @@ try
                     codeQlJobs = $codeqlJobs
                 }
             }
-            $buildArgs = @{
+            $doBuildArgs = @{
                 toolSet = $toolset 
                 consoleLog = $consolelog
                 config = $config 
@@ -565,7 +820,20 @@ try
                 # where the live progress of the next ten minutes is.
                 log " codeql analysis progress: $($codeQlPaths.log)"
             }
-            $larr = @(doBuild @buildArgs)
+            <#
+            The dispatch. Everything above this point - project resolution,
+            -logDir handling, the -buildNumber resolution, the version files,
+            the per-run log paths, the exit-code and warning inspection below -
+            is shared by both build systems rather than duplicated (§2.5.3).
+            #>
+            if ($buildSystem -eq 'cargo') {
+                $larr = @(doCargoBuild -config $config -platform $platform -target $target `
+                        -projectPath $projectPath -log $log -errlog $errlog -warnlog $warnlog `
+                        -stampinfVersion $stampinfVersion -cargoArgs $buildArgs -stageRoot $cargoStageRoot `
+                        -libclangPath $libclangPath)
+            } else {
+                $larr = @(doBuild @doBuildArgs)
+            }
             $runEnd = Get-Date
             if ($larr.Count -eq 0)
             {

@@ -13,6 +13,17 @@ jobs:
       run: >
         ./tests/test1.ps1
 
+    # The cargo path is asserted separately rather than from inside test1.ps1,
+    # so that the MSBuild test stays byte-identical to what it has always run
+    # (PLAN.md §2.5.3 keeps the MSBuild path's behaviour out of this change).
+    - name: Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: cargo contract tests (C1-C9)
+      working-directory: ${{env.GITHUB_WORKSPACE}}
+      run: >
+        ./tests/test-rust.ps1
+
     - name: CodeQL support tests
       working-directory: ${{env.GITHUB_WORKSPACE}}
       run: >

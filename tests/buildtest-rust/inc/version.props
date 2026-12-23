@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<!--
+  C7 fixture: a committed version.props at a non-default 2.3.4, so a run with
+  -buildNumber 7 must produce 2.3.4.7 in inc/ntverp.h and in STAMPINF_VERSION.
+  If build.ps1 passed its 1/0/0 defaults instead of reading this file, the
+  assertion fails - which is the whole point of the row.
+-->
+<PropertyGroup>
+	<verMajor>2</verMajor>
+	<verMinor>3</verMinor>
+	<verRev>4</verRev>
+</PropertyGroup>
+</Project>

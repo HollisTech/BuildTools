@@ -17,6 +17,15 @@ The build can optionally run [CodeQL](docs/codeql.md) static analysis of the
 driver source code (`-codeql`), and create a driver verification log from the
 results (`-dvl`).
 
+`-buildSystem cargo` builds a Rust driver package through `cargo wdk` with the
+same parameters, the same three log files, the same warning policy and the same
+`bin/<config>/<platform>/` layout. "Rust (cargo) builds" in
+[build](docs/build.md) is the nine-element contract that defines what
+"supports Rust builds" means; `-codeql`/`-dvl`/`-properties`/`-toolset` are
+refused by name there rather than silently ignored, and
+[tests/test-rust.ps1](tests/test-rust.ps1) asserts the contract element by
+element.
+
 ## [codeql](docs/codeql.md)
 Install, and report on, the three CodeQL components used for Windows driver
 analysis: the CLI, the query packs the driver suites need, and dvl.exe.
