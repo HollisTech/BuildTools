@@ -12,7 +12,7 @@
 
     What this fixture cannot cover: a real UMDF package built, packaged, infverif'd,
     signed and installed. That half of the contract is the consuming project's gate
-    (PLAN.md M0b), which is why docs/build.md says so.
+    (PLAN.md M0b), which is why docs/internal/cargo-contract.md says so.
 
     The results are printed as one line per row and written to
     cargo-contract-results.json next to this script; the process exits non-zero if

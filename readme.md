@@ -19,12 +19,19 @@ results (`-dvl`).
 
 `-buildSystem cargo` builds a Rust driver package through `cargo wdk` with the
 same parameters, the same three log files, the same warning policy and the same
-`bin/<config>/<platform>/` layout. "Rust (cargo) builds" in
-[build](docs/build.md) is the nine-element contract that defines what
-"supports Rust builds" means; `-codeql`/`-dvl`/`-properties`/`-toolset` are
-refused by name there rather than silently ignored, and
+`bin/<config>/<platform>/` layout. The
+[cargo contract](docs/internal/cargo-contract.md) is the nine-element contract
+that defines what "supports Rust builds" means; `-codeql`/`-dvl`/`-properties`/
+`-toolset` are refused by name rather than silently ignored, and
 [tests/test-rust.ps1](tests/test-rust.ps1) asserts the contract element by
-element.
+element. The bindgen and signing inputs that path needs are resolved by
+[cargoEnv](docs/cargoEnv.md) from a toolset hint.
+
+## [cargoEnv](docs/cargoEnv.md)
+Resolves the toolchain environment the cargo build path needs - libclang for
+bindgen, and the SDK signing tools cargo-wdk signs the package with - from a
+toolset hint, instead of expecting either at a fixed path.
+
 
 ## [codeql](docs/codeql.md)
 Install, and report on, the three CodeQL components used for Windows driver
