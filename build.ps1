@@ -212,7 +212,7 @@
     written, and the package cargo-wdk produces is staged into
     bin/<configuration>/<platform>/<name>/.
 
-    See docs/build.md, "Rust (cargo) builds", for the C1-C9 contract.
+    See docs/internal/cargo-contract.md for the C1-C9 contract.
 
 .PARAMETER buildArgs
     Extra arguments appended to `cargo wdk build`, for example
@@ -226,7 +226,8 @@
     itself), for the Rust path's bindgen step. When specified it is validated
     before cargo runs, so a wrong path fails with a message naming this
     parameter instead of as a bindgen panic. When not specified, LIBCLANG_PATH
-    is left exactly as the environment set it.
+    is left exactly as the environment set it; docs/cargoEnv.md resolves the
+    directory from a toolset hint for a caller that has no build environment.
 
 .PARAMETER help
     Switch to display detailed help for this script.
@@ -407,7 +408,7 @@ function Assert-CargoParameters {
         exit-refused "-properties is an MSBuild concept and is not supported with -buildSystem cargo. Use -buildArgs for cargo flags."
     }
     if ($Toolset -ne 'EWDK') {
-        exit-refused "-toolset $Toolset is an MSBuild concept and is not supported with -buildSystem cargo. The Rust toolchain is pinned in rust/rust-toolchain.toml; see docs/build.md."
+        exit-refused "-toolset $Toolset is an MSBuild concept and is not supported with -buildSystem cargo. The Rust toolchain is pinned in rust/rust-toolchain.toml; if the cargo build needs a toolchain environment, docs/cargoEnv.md resolves it from a toolset hint."
     }
     foreach ($p in @($Platforms)) {
         if ("$p" -notin @('x64','ARM64','all')) {
@@ -423,7 +424,7 @@ function Assert-CargoParameters {
         exit-refused "-target $Target is not supported with -buildSystem cargo. Use Build, Rebuild or Clean."
     }
     if ($CodeQl -or $Dvl) {
-        exit-refused "-codeql and -dvl are refused with -buildSystem cargo: the CodeQL C/C++ extractor cannot see Rust, and cargo-wdk offers no hook to hand it a build, so the analysis would report clean on nothing. See docs/build.md, 'Rust (cargo) builds'."
+        exit-refused "-codeql and -dvl are refused with -buildSystem cargo: the CodeQL C/C++ extractor cannot see Rust, and cargo-wdk offers no hook to hand it a build, so the analysis would report clean on nothing. See docs/internal/cargo-contract.md, C9."
     }
     if (-not [string]::IsNullOrEmpty($Libclang)) {
         if (!(Test-Path $Libclang)) {
