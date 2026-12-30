@@ -752,6 +752,18 @@ try
     #>
     if ($buildSystem -eq 'cargo') {
         $cargoWdk = getCargoWdkStatus -projectPath $projectPath
+        <#
+            What the probe actually read, for the failure messages only: "not found" without
+            the listing that produced it is the kind of message that costs an hour.
+        #>
+        $probeSaid = ''
+        if ($cargoWdk.probeError) { $probeSaid = " ($($cargoWdk.probeError))" }
+        if ([string]::IsNullOrWhiteSpace($cargoWdk.probe)) {
+            $probeSaid += " (cargo --list produced nothing to read)"
+        }
+        else {
+            $probeSaid += " (cargo --list read: '" + (($cargoWdk.probe -replace '\s+', ' ').Trim()) + "')"
+        }
         if ($cargoWdk.available) {
             $where = 'cargo-wdk on PATH'
             if ($cargoWdk.source -eq 'alias') { $where = "the project's alias ($($cargoWdk.line))" }
@@ -759,13 +771,12 @@ try
         }
         elseif ($noCargoWdkInstall) {
             exit-refused ("'cargo wdk' does not resolve in '$projectPath' and -noCargoWdkInstall was specified" +
-                $(if ($cargoWdk.probeError) { " ($($cargoWdk.probeError))" } else { "" }) +
+                $probeSaid +
                 ". Install it with 'cargo install cargo-wdk --version $cargoWdkVersion --locked', or drop -noCargoWdkInstall and the build will.")
         }
         else {
             $installCommand = "cargo install cargo-wdk --version $cargoWdkVersion --locked"
-            log ("cargo-wdk: 'cargo wdk' does not resolve in $projectPath" +
-                $(if ($cargoWdk.probeError) { " ($($cargoWdk.probeError))" } else { "" }) +
+            log ("cargo-wdk: 'cargo wdk' does not resolve in $projectPath" + $probeSaid +
                 "; installing the pinned cargo-wdk: $installCommand")
             & cargo install cargo-wdk --version $cargoWdkVersion --locked
             if ($LASTEXITCODE -ne 0) {
@@ -774,7 +785,7 @@ try
             $cargoWdk = getCargoWdkStatus -projectPath $projectPath
             if (-not $cargoWdk.available) {
                 exit-refused ("cargo-wdk was installed and 'cargo wdk' still does not resolve in '$projectPath'" +
-                    $(if ($cargoWdk.probeError) { " ($($cargoWdk.probeError))" } else { "" }) +
+                    $probeSaid +
                     ". Check that $env:CARGO_HOME\bin (or ~/.cargo/bin) is on PATH.")
             }
             log "cargo-wdk: installed $cargoWdkVersion; 'cargo wdk' resolves from cargo-wdk on PATH"

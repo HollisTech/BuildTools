@@ -1946,7 +1946,10 @@ function publishCodeQlAnalysis {
     --list` run in the project directory rather than a PATH lookup, because a PATH lookup
     cannot see an alias: it would report the fixture's deliberately aliased project as
     missing, and the caller would then install a subcommand the project had replaced or
-    refuse a build that works.
+    refuse a build that works. When the listing cannot be read at all - a redirected native
+    command's output has arrived in shapes a line parser can miss, and CI found one - a
+    cargo-wdk executable on PATH answers instead, which can only ever turn a false "absent"
+    into "present".
 
     Nothing here installs anything: this decides, the caller acts.
 
@@ -1960,7 +1963,7 @@ function publishCodeQlAnalysis {
 
 .EXAMPLE
     $status = getCargoWdkStatus -projectPath .
-    if (-not $status.available) { Install-CargoWdk ... }
+    if (-not $status.available) { ... }
 #>
 function getCargoWdkStatus {
     param(
@@ -1968,19 +1971,25 @@ function getCargoWdkStatus {
         [string[]] $listOutput = $null
     )
     $probeError = $null
-    $lines = $listOutput
-    if ($null -eq $lines) {
-        $lines = @()
+    $text = $null
+    $probed = ($null -eq $listOutput)
+    if (-not $probed) {
+        $text = (@($listOutput) -join "`n")
+    }
+    else {
         Push-Location -LiteralPath $projectPath
         try {
             <#
                 2>&1 so cargo's own complaint (a bad manifest, a network error) is
-                captured with the list instead of escaping as a separate stream. When the
-                probe itself failed the caller still gets an answer - absent - and the
-                reason in probeError, so it can be reported rather than guessed at.
+                captured with the list instead of escaping as a separate stream. The
+                captured objects are joined and split again below rather than iterated:
+                redirected native output can arrive as one string or as one string per
+                line, and the answer must not depend on which.
             #>
-            $lines = @(& cargo --list 2>&1 | ForEach-Object { "$_" })
-            if ($LASTEXITCODE -ne 0) { $probeError = "cargo --list exited $LASTEXITCODE" }
+            $text = (@(& cargo --list 2>&1 | ForEach-Object { "$_" }) -join "`n")
+            $code = 0
+            if (Test-Path -Path 'variable:LASTEXITCODE') { $code = $LASTEXITCODE }
+            if ($code -ne 0) { $probeError = "cargo --list exited $code" }
         }
         catch {
             $probeError = "cargo --list failed: $($_.Exception.Message)"
@@ -1989,20 +1998,50 @@ function getCargoWdkStatus {
             Pop-Location
         }
     }
-    foreach ($line in $lines) {
-        <#
-            cargo lists a command in a column: "    wdk" for an external subcommand, and
-            "    wdk                  alias: run --quiet --" for an alias. The command
-            column is the name; anything after it says which kind it is.
-        #>
-        if ($line -match '^\s{2,}wdk(\s|$)') {
-            $source = 'subcommand'
-            if ($line -match '\balias\s*:') { $source = 'alias' }
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        $probeError = (@($probeError, 'cargo --list produced no output') | Where-Object { $_ }) -join '; '
+        $text = ''
+    }
+    <#
+        The command column is the name: "    wdk" for an external subcommand and
+        "    wdk                  alias: run --quiet --" for an alias. Anything after the
+        name says which kind it is. Line-anchored with (?m) so it matches the captured text
+        whether that arrived as one string or as many.
+    #>
+    $wdkPattern = '(?m)^[ \t]+wdk([ \t]|$)'
+    $line = @($text -split "`r?`n" | Where-Object { $_ -match $wdkPattern } | Select-Object -First 1)
+    # the probe's own words, so a caller reporting "not found" can say what it read
+    $probe = $text.Substring(0, [Math]::Min(200, $text.Length))
+    if ($line.Count -and $line[0]) {
+        $source = 'subcommand'
+        if ($line[0] -match '\balias\s*:') { $source = 'alias' }
+        return [pscustomobject]@{
+            available  = $true
+            source     = $source
+            line       = $line[0].Trim()
+            probeError = $probeError
+            probe      = $probe
+        }
+    }
+    <#
+        A second, independent answer, and only when the probe itself ran: cargo runs
+        `cargo-wdk` from PATH for a subcommand, so the executable being there is decisive
+        even when its listing cannot be read (a redirected `cargo --list` has arrived in
+        shapes a parser can miss, and a false "absent" here installs what is already
+        installed or refuses a build that works). Only availability is taken from this; the
+        listing remains what says *which* of the two answered, because an alias is not on
+        PATH at all. A listing passed in by a test is the answer by definition, so this
+        does not run then.
+    #>
+    if ($probed) {
+        $onPath = Get-Command -Name 'cargo-wdk' -ErrorAction SilentlyContinue
+        if ($onPath) {
             return [pscustomobject]@{
                 available  = $true
-                source     = $source
-                line       = $line.Trim()
+                source     = 'subcommand'
+                line       = "cargo-wdk on PATH ($($onPath.Source))"
                 probeError = $probeError
+                probe      = $probe
             }
         }
     }
@@ -2011,6 +2050,7 @@ function getCargoWdkStatus {
         source     = 'absent'
         line       = ''
         probeError = $probeError
+        probe      = $probe
     }
 }
 

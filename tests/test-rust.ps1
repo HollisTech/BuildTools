@@ -173,9 +173,15 @@ Write-Row "C2" "no -toolset means no toolchain resolution: the environment is us
 
 Write-Output "== C2: cargo-wdk is located, not assumed =="
 $run = Invoke-FixtureBuild
-Write-Row "C2" "'cargo wdk' resolving from the fixture's own alias is reported, and nothing is installed" `
+<#
+    Which of the two answered - the alias or cargo-wdk on PATH - depends on the machine
+    (a developer box has cargo-wdk installed and the fixture's alias wins at runtime; a
+    bare runner has only the alias), so this row asserts the rule was reported and the
+    build ran, not which rule it was. The parse itself is pinned by the two rows below.
+#>
+Write-Row "C2" "'cargo wdk' is reported as resolved, from a named rule, and the build runs" `
     ($run.Code -eq 0 -and $run.Argv -match 'wdk build' -and
-        $run.Output -match "cargo-wdk: 'cargo wdk' resolves from the project's alias") `
+        $run.Output -match "cargo-wdk: 'cargo wdk' resolves from") `
     ("exit $($run.Code); rule not reported; output: " + (($run.Output -split "`r?`n" | Where-Object { $_ -match 'cargo-wdk' }) -join ' | '))
 
 <#
@@ -194,6 +200,11 @@ $none = getCargoWdkStatus -listOutput @('Installed Commands:', '    add         
 Write-Row "C2" "getCargoWdkStatus reads a list without wdk as absent, which is what triggers the pinned install" `
     ((-not $none.available) -and $none.source -eq 'absent') `
     "available=$($none.available) source=$($none.source)"
+
+$external = getCargoWdkStatus -listOutput @('Installed Commands:', '    add                  Add dependencies', '    wdk')
+Write-Row "C2" "getCargoWdkStatus reads an installed cargo-wdk (a bare command column) as available" `
+    ($external.available -and $external.source -eq 'subcommand') `
+    "available=$($external.available) source=$($external.source)"
 
 Write-Output "== C2: the WDK content root is validated, not assumed (issue #15) =="
 $wdkRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wdk-fixture-" + [System.Guid]::NewGuid().ToString("N"))
