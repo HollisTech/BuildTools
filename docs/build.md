@@ -150,6 +150,16 @@ Specifies the Visual Studio toolset to use for the build. Valid options are:
 | Required: | false |
 
 
+With `-buildSystem cargo` it is the toolchain hint. The cargo build does not use this
+toolset's compiler - the project's `rust-toolchain.toml` pins that - it uses the toolset to
+locate the components cargo does not supply: libclang for bindgen, the SDK signing tools
+cargo-wdk signs the package with, and the WDK content root wdk-build reads headers and
+libraries from. Name a toolset and the build resolves them and reports the rule that
+answered each; leave it at the `EWDK` default and the environment you launched in is used
+as it is, because an EWDK supplies an MSBuild environment and no Visual Studio environment
+script. [cargoEnv](cargoEnv.md) is that resolution, runnable on its own.
+
+
 ### `-projectPath`
 
 
@@ -703,10 +713,11 @@ parameters keep their meaning and are translated, not passed through:
 `-configurations Release|Debug` becomes `--profile release|dev`,
 `-platforms x64|ARM64` becomes `--target-arch amd64|arm64`, and `-target
 Build|Rebuild|Clean` becomes `cargo wdk build`, `cargo wdk clean`, or
-clean-then-build. Concepts cargo does not have are refused by name - with a
-non-zero exit and no cargo invocation - rather than silently ignored:
-`-properties`, a non-default `-toolset`, `-platforms x86|Win32`, and
-`-codeql`/`-dvl`. See "Rust (cargo) builds" below for the full contract.
+clean-then-build. `-toolset` is the toolchain hint that locates the components
+cargo does not supply (see `-toolset` above). Concepts cargo does not have are
+refused by name - with a non-zero exit and no cargo invocation - rather than
+silently ignored: `-properties`, `-platforms x86|Win32`, and `-codeql`/`-dvl`. See
+"Rust (cargo) builds" below.
 
 ### `-buildArgs`
 
@@ -748,8 +759,35 @@ When specified it is validated before cargo runs, so a wrong path fails with a
 message naming this parameter instead of surfacing as a bindgen panic
 (`Unable to find libclang: "couldn't find any valid shared libraries matching:
 ['clang.dll', 'libclang.dll']..."`), and it is then exported as `LIBCLANG_PATH`
-for the build itself. When it is not specified, `LIBCLANG_PATH` is left exactly
-as the environment set it. The C++ path does not need it.
+for the build itself. When it is not specified, the directory comes from
+`-toolset` resolution - [cargoEnv](cargoEnv.md) - if a toolset was named, and is
+otherwise left exactly as the environment set it. The C++ path does not need it.
+
+### `-noCargoWdkInstall`
+
+
+Refuse, by name, when `cargo wdk` does not resolve, instead of installing it.
+
+
+| | |
+|---|---|
+| Type: | SwitchParameter |
+| DefaultValue: | False |
+| ParameterValue: | SwitchParameter |
+| PipelineInput: | false |
+| Position: | named |
+| Required: | false |
+
+
+The cargo path checks for the `wdk` subcommand before it builds, and where it
+comes from decides what happens next: cargo-wdk on `PATH`, or a project alias
+(tests/buildtest-rust aliases `wdk` onto `cargo run` to stay hermetic), is
+used as it is. When neither answers, the build installs the pinned
+`cargo-wdk` 0.2.0 with `cargo install cargo-wdk --version 0.2.0 --locked` and
+continues, so a first cargo build on a machine without cargo-wdk builds instead
+of stopping to print a command. `-noCargoWdkInstall` turns that into one named
+failure instead - for a machine that must not reach crates.io - and names the
+same command.
 
 ### `-help`
 
@@ -769,36 +807,42 @@ Switch to display detailed help for this script.
 ## Rust (cargo) builds
 
 `-buildSystem cargo` builds a Rust workspace through the same framework as an MSBuild
-solution: the same `-configurations`/`-platforms` vocabulary, the same three log files,
-the same `allowed-warnings.json` policy, the same exit contract and the same
-`bin/<Configuration>/<Platform>/<name>/` output layout. The toolchain is the project's
-own `rust-toolchain.toml`, and the package is produced by `cargo wdk`, so `cargo-wdk`
-has to be installed.
+solution: the same `-configurations`/`-platforms` vocabulary, the same three log files, the
+same `allowed-warnings.json` policy, the same exit contract, and the package `cargo wdk`
+produces staged into `bin/<Configuration>/<Platform>/<name>/`. The compiler is the
+project's own `rust-toolchain.toml` - nothing here selects one.
 
-Two inputs have to be reachable, or the build fails: **libclang**, because `wdk-sys`
-and `htsvsp-abi` run bindgen and bindgen aborts without it (`-libclangPath`, or
-`LIBCLANG_PATH`); and the **SDK signing tools** `certmgr.exe` and `signtool.exe`,
-because `cargo-wdk` signs the package it produces. A Visual Studio developer prompt has
-both; [cargoEnv](cargoEnv.md) resolves both from a toolset hint, for callers whose build
-environment does not come from one:
+**What cargo does not ship.** The package is produced by `cargo wdk`, so `cargo-wdk` has to
+be available; the build checks for it and installs the pinned 0.2.0 when nothing answers
+(see `-noCargoWdkInstall`). Three more inputs come from a toolchain: libclang for bindgen,
+`certmgr.exe`/`signtool.exe` for the signing `cargo-wdk` does, and the WDK content root the
+headers and libraries are read from. **`-toolset` is the one parameter that says where to
+look**:
 
 ```powershell
-.\BuildTools\cargoEnv.ps1 -toolset VS2026 -githubEnv
+.\BuildTools\build.ps1 -buildSystem cargo -toolset VS2026 -buildNumber 84
 ```
 
-Concepts cargo does not have are refused by name rather than silently ignored:
-`-properties`, `-toolset`, `-platforms x86`, and `-codeql`/`-dvl`. The nine-element
-contract those refusals belong to - and what its test fixture covers, and what it
-cannot - is maintainer documentation:
+The build resolves those three inputs from the named toolset, reports the rule that answered
+each, and exports `LIBCLANG_PATH`, `WDKContentRoot` and the signing tools directory for the
+cargo process it starts. Without `-toolset` the environment is used exactly as inherited,
+which is what a developer prompt and CI that sets its own variables want.
+[cargoEnv](cargoEnv.md) documents the rules and runs standalone when you need the answers
+in your own shell or in `GITHUB_ENV`.
+
+**Refused, by name.** `-properties`, `-platforms x86`, and `-codeql`/`-dvl` exit non-zero
+before anything runs, because cargo has no equivalent and a build of nothing must never read
+as success. The nine-element contract those refusals belong to - and what its test fixture
+covers, and what it cannot - is maintainer documentation:
 [internal/cargo-contract.md](internal/cargo-contract.md).
 
 **Example.**
 
 ```powershell
-# a Rust driver workspace, Release/x64, through the framework:
-.\BuildTools\build.ps1 -buildSystem cargo -configurations Release -platforms x64 -buildNumber 84
+# Release/x64 through the framework, toolchain located from VS2026:
+.\BuildTools\build.ps1 -buildSystem cargo -toolset VS2026 -configurations Release -platforms x64 -buildNumber 84
 
-# clean rebuild:
+# clean rebuild, environment as inherited:
 .\BuildTools\build.ps1 -buildSystem cargo -target Rebuild
 
 # refused, by name, before anything runs:

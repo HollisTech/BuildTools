@@ -22,15 +22,20 @@ same parameters, the same three log files, the same warning policy and the same
 `bin/<config>/<platform>/` layout. The
 [cargo contract](docs/internal/cargo-contract.md) is the nine-element contract
 that defines what "supports Rust builds" means; `-codeql`/`-dvl`/`-properties`/
-`-toolset` are refused by name rather than silently ignored, and
+`-platforms x86|Win32` are refused by name rather than silently ignored, and
 [tests/test-rust.ps1](tests/test-rust.ps1) asserts the contract element by
-element. The bindgen and signing inputs that path needs are resolved by
-[cargoEnv](docs/cargoEnv.md) from a toolset hint.
+element. `-toolset` names the toolchain that supplies what cargo does not -
+libclang for bindgen, the SDK signing tools, and the WDK content root - which
+[cargoEnv](docs/cargoEnv.md) resolves and reports the rule for; `cargo-wdk`
+itself is installed at the pinned version when it is missing.
 
 ## [cargoEnv](docs/cargoEnv.md)
 Resolves the toolchain environment the cargo build path needs - libclang for
-bindgen, and the SDK signing tools cargo-wdk signs the package with - from a
-toolset hint, instead of expecting either at a fixed path.
+bindgen, the SDK signing tools cargo-wdk signs the package with, and the WDK
+content root wdk-build reads headers from - from a toolset hint, instead of
+expecting any of them at a fixed path. A WDK restored from nuget is validated
+rather than assumed: a package whose paths do not resolve is an error naming the
+package, not a silent fall back to the machine's installed WDK.
 
 
 ## [codeql](docs/codeql.md)

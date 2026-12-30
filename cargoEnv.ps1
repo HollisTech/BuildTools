@@ -5,20 +5,29 @@
 
 .DESCRIPTION
     A cargo build starts from no Visual Studio environment at all (contract element C2),
-    but two of its inputs live in one: libclang.dll, because wdk-sys and htsvsp-abi run
-    bindgen and bindgen aborts without it, and certmgr.exe/signtool.exe, because
-    cargo-wdk signs the package it produces.
+    but three of its inputs live in one: libclang.dll, because wdk-sys and htsvsp-abi run
+    bindgen and bindgen aborts without it; certmgr.exe/signtool.exe, because cargo-wdk signs
+    the package it produces; and the WDK content root, because wdk-build reads the headers
+    and libraries a driver compiles against from there.
 
-    Neither is assumed to be at a particular path. The caller names a toolset - the same
-    command-line hint build.ps1 and wdkEnv.ps1 take - and this script evaluates that
-    toolset's own environment script. Every directory it then searches is one the
+    None of the three is assumed to be at a particular path. The caller names a toolset -
+    the same command-line hint build.ps1 uses for the cargo path - and this script evaluates
+    that toolset's own environment script. Every directory it then searches is one the
     toolchain reports about itself: VCToolsInstallDir, WindowsSdkDir/WindowsSDKVersion,
     and PATH as the environment script leaves it. Anything that has to be found by
     searching is reported as such, with the directories that were tried, so a failure
     says what was looked for and where rather than only that nothing was found.
 
-    This script changes no build behaviour: it resolves, validates and reports. The
-    cargo build itself takes the result through -libclangPath / LIBCLANG_PATH.
+    The WDK content root is the exception to "the toolset reports it", because a WDK can
+    arrive in a project instead of on the machine: Microsoft.Windows.WDK.<arch>.<version>
+    restored from nuget, whose c\ folder mirrors a WDK root. That is BuildTools issue #15 -
+    a nuget WDK is per-project and version-specific, so a package that is present but whose
+    Include/Lib trees do not resolve is an ERROR naming the package, never a silent
+    fallback to the machine's installed WDK (which would build against another servicing).
+    See getWdkContentRoot in buildFuncs.psm1 for the rules and their order.
+
+    This script changes no build behaviour: it resolves, validates and reports. The cargo
+    build then takes the result through LIBCLANG_PATH, PATH and WDKContentRoot.
 
 .PARAMETER toolset
     The toolchain hint - where the MSVC and SDK toolchain is. One of "EWDK", "VS2026",
@@ -35,16 +44,29 @@
     A directory holding certmgr.exe and signtool.exe. Validated, and used in preference
     to any resolution.
 
+.PARAMETER wdkContentRoot
+    A WDK content root: the folder holding Include\<version>\km and Lib\<version>. Validated,
+    and used in preference to any resolution. The WDKContentRoot environment variable is
+    honoured the same way, so an environment that already named a root is not re-guessed.
+
+.PARAMETER projectPath
+    The project directory, whose restored WDK nuget packages are candidates for the content
+    root: <projectPath>\packages\Microsoft.Windows.WDK.<arch>.<version>\c, then
+    <projectPath>\..\packages\..., then <projectPath> itself. Defaults to this directory.
+
+.PARAMETER architecture
+    x64 or arm64: which nuget WDK package to prefer when a project has several. Default x64.
+
 .PARAMETER githubEnv
-    Writes the resolved values where later CI steps can see them: LIBCLANG_PATH into
-    $env:GITHUB_ENV, the signing tools directory into $env:GITHUB_PATH. Requires GitHub
-    Actions' own environment files to be present, and fails by name when they are not,
-    because a silently unwritten variable would be a green step with no effect.
+    Writes the resolved values where later CI steps can see them: LIBCLANG_PATH and
+    WDKContentRoot into $env:GITHUB_ENV, the signing tools directory into $env:GITHUB_PATH.
+    Requires GitHub Actions' own environment files to be present, and fails by name when
+    they are not, because a silently unwritten variable would be a green step with no effect.
 
 .EXAMPLE
     .\cargoEnv.ps1 -toolset VS2026
-    Reports which toolchain the hint resolves to, the libclang directory and the SDK
-    tools directory, and exports LIBCLANG_PATH in the session.
+    Reports which toolchain the hint resolves to, the libclang directory, the SDK tools
+    directory and the WDK content root, and exports them in the session.
 
 .EXAMPLE
     .\cargoEnv.ps1 -toolset VS2026 -githubEnv
@@ -60,6 +82,10 @@ param(
     [string]$toolset="VS2026",
     [string]$libclangPath=$null,
     [string]$sdkToolsPath=$null,
+    [string]$wdkContentRoot=$null,
+    [string]$projectPath=".",
+    [ValidateSet("x64","arm64")]
+    [string]$architecture="x64",
     [switch]$githubEnv
 )
 
@@ -282,11 +308,68 @@ if (-not $sdkTools) {
     exit 1
 }
 
+<#
+    The WDK content root, by the rules getWdkContentRoot documents - and the one place
+    issue #15 lands. A nuget WDK restored into the project is a candidate, and a package
+    that is present but does not resolve stops the script by name instead of letting the
+    machine's installed WDK answer in its place: the driver would then be built against a
+    different servicing than the one it was packaged with.
+
+    The KitsRoot10 value is read here rather than inside the resolver so the resolver stays
+    a pure decision over paths, which is what its tests exercise.
+#>
+$kitsRoot10 = $null
+try {
+    $kits = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name 'KitsRoot10' -ErrorAction Stop
+    if ($kits -and $kits.PSObject.Properties.Name -contains 'KitsRoot10') { $kitsRoot10 = $kits.KitsRoot10 }
+}
+catch {
+    # no registry value is a normal state on a machine whose WDK came from nuget or an eWDK
+    $kitsRoot10 = $null
+}
+
+$wdkSearchRoots = @()
+foreach ($candidate in @($projectPath, (Split-Path -Path $projectPath -Parent))) {
+    if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+    if (Test-Path -LiteralPath $candidate -PathType Container) {
+        $wdkSearchRoots += (Resolve-Path -LiteralPath $candidate).Path
+    }
+}
+
+$wdk = getWdkContentRoot -explicitRoot $wdkContentRoot `
+    -envRoot (env-or-empty 'WDKContentRoot') `
+    -searchRoots $wdkSearchRoots `
+    -toolsetRoot (env-or-empty 'WindowsSdkDir') `
+    -registryRoot $kitsRoot10 `
+    -architecture $architecture
+
+if (-not $wdk.root) {
+    Write-Host "ERROR: $($wdk.error)"
+    Write-Host "Note issue #15: a nuget-based WDK is per-project and version-specific, so its paths are validated here rather than assumed (docs/cargoEnv.md)."
+    exit 1
+}
+
 Write-Host "cargoEnv: libclang   $libclang  (resolved by: $libclangRule)"
 Write-Host "cargoEnv: sdk tools  $sdkTools  (resolved by: $sdkToolsRule)"
+Write-Host "cargoEnv: wdk root   $($wdk.root)  (resolved by: $($wdk.rule))"
 
-# Export in this session too, so a local caller can build in it after running this.
+<#
+    Export in this session too, so a local caller can build in it after running this - and
+    so a build.ps1 that invoked this script hands the same three answers to the cargo
+    process it starts.
+#>
 $env:LIBCLANG_PATH = $libclang
+$env:WDKContentRoot = $wdk.root
+<#
+    The signing tools go on PATH because that is how cargo-wdk finds signtool.exe and
+    certmgr.exe; the directory is prepended, not appended, so the toolset's own SDK wins
+    over an older one already on PATH. Guarded so running this twice does not stack.
+#>
+$pathEntries = @((env-or-empty 'PATH') -split ';' | Where-Object { $_ })
+if ($pathEntries -notcontains $sdkTools) {
+    $env:PATH = (@($sdkTools) + $pathEntries) -join ';'
+    Write-Host "cargoEnv: prepended the signing tools directory to PATH"
+}
 
 if ($githubEnv) {
     $githubEnvFile = env-or-empty 'GITHUB_ENV'
@@ -296,8 +379,9 @@ if ($githubEnv) {
         exit 1
     }
     "LIBCLANG_PATH=$libclang" | Out-File -FilePath $githubEnvFile -Append -Encoding utf8
+    "WDKContentRoot=$($wdk.root)" | Out-File -FilePath $githubEnvFile -Append -Encoding utf8
     $sdkTools | Out-File -FilePath $githubPathFile -Append -Encoding utf8
-    Write-Host "cargoEnv: exported LIBCLANG_PATH to GITHUB_ENV and the signing tools directory to GITHUB_PATH"
+    Write-Host "cargoEnv: exported LIBCLANG_PATH and WDKContentRoot to GITHUB_ENV and the signing tools directory to GITHUB_PATH"
 }
 
 exit 0

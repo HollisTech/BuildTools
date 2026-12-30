@@ -135,19 +135,107 @@ Write-Row "C1" "-target Clean -> cargo wdk clean only" `
 
 foreach ($refusal in @(
         @{ name = "-platforms x86"; extra = @{ platforms = "x86" }; expect = "-platforms x86" },
-        @{ name = "-properties a=b"; extra = @{ properties = @("a=b") }; expect = "-properties" },
-        @{ name = "-toolset VS2022"; extra = @{ toolset = "VS2022" }; expect = "-toolset" })) {
+        @{ name = "-properties a=b"; extra = @{ properties = @("a=b") }; expect = "-properties" })) {
     $run = Invoke-FixtureBuild -Extra $refusal.extra
     Write-Row "C1" "$($refusal.name) is refused by name, without invoking cargo" `
         ($run.Code -ne 0 -and $run.Argv -eq "" -and $run.Output -match [regex]::Escape($refusal.expect)) `
         ("exit $($run.Code); cargo invoked: $($run.Argv -ne ''); output matched: $($run.Output -match [regex]::Escape($refusal.expect))")
 }
 
+<#
+    -toolset is the cargo path's toolchain hint, not an MSBuild concept to refuse: it
+    locates libclang, the SDK signing tools and the WDK content root (C2) and selects no
+    compiler. What this asserts is the contract change itself - the hint is handed to the
+    resolution and the parameter is not refused - and not that the resolution succeeds:
+    whether a given toolset is installed on the machine running this test is not the
+    contract, and asserting it would make the row machine-dependent.
+#>
+$run = Invoke-FixtureBuild -Extra @{ toolset = "VS2022" }
+Write-Row "C1" "-toolset VS2022 is accepted as the toolchain hint (handed to the resolution, not refused)" `
+    (($run.Output -match "toolset hint 'VS2022'") -and ($run.Output -notmatch 'is an MSBuild concept')) `
+    ("the resolution did not receive the hint, or the parameter was refused as an MSBuild concept")
+
 Write-Output "== C2: environment is resolved, not assumed =="
 $run = Invoke-FixtureBuild -Extra @{ libclangPath = "C:\does\not\exist\libclang.dll" }
 Write-Row "C2" "-libclangPath that does not exist fails up front, naming the parameter, before cargo runs" `
     ($run.Code -ne 0 -and $run.Argv -eq "" -and $run.Output -match '\-libclangPath') `
     ("exit $($run.Code); cargo invoked: $($run.Argv -ne '')")
+
+<#
+    Without -toolset nothing is resolved: the environment is used exactly as inherited.
+    That is what keeps this whole file hermetic on a runner with nothing installed, and it
+    is a rule rather than an accident, so it is asserted here.
+#>
+$run = Invoke-FixtureBuild
+Write-Row "C2" "no -toolset means no toolchain resolution: the environment is used as inherited" `
+    (($run.Output -notmatch 'cargoEnv: toolset hint') -and ($run.Output -match 'cargo-wdk:')) `
+    "the run resolved a toolchain without being given a hint, or did not report the cargo-wdk rule"
+
+Write-Output "== C2: cargo-wdk is located, not assumed =="
+$run = Invoke-FixtureBuild
+Write-Row "C2" "'cargo wdk' resolving from the fixture's own alias is reported, and nothing is installed" `
+    ($run.Code -eq 0 -and $run.Argv -match 'wdk build' -and
+        $run.Output -match "cargo-wdk: 'cargo wdk' resolves from the project's alias") `
+    ("exit $($run.Code); rule not reported; output: " + (($run.Output -split "`r?`n" | Where-Object { $_ -match 'cargo-wdk' }) -join ' | '))
+
+<#
+    build.ps1 removes buildFuncs from the session in its own finally block, so the module is
+    imported here - after the last build.ps1 call above and before the pure-function rows
+    below, which must not be separated from the import by another build.
+#>
+Import-Module (Join-Path (Split-Path $root -Parent) 'buildFuncs.psm1') -Force
+
+$absent = getCargoWdkStatus -listOutput @('Installed Commands:', '    add                  Add dependencies', '    wdk-none             not it', '    wdk                  alias: run --quiet --')
+Write-Row "C2" "getCargoWdkStatus reads an aliased wdk as available, from the alias (not a PATH lookup)" `
+    ($absent.available -and $absent.source -eq 'alias') `
+    "available=$($absent.available) source=$($absent.source)"
+
+$none = getCargoWdkStatus -listOutput @('Installed Commands:', '    add                  Add dependencies', '    build                Compile a local package')
+Write-Row "C2" "getCargoWdkStatus reads a list without wdk as absent, which is what triggers the pinned install" `
+    ((-not $none.available) -and $none.source -eq 'absent') `
+    "available=$($none.available) source=$($none.source)"
+
+Write-Output "== C2: the WDK content root is validated, not assumed (issue #15) =="
+$wdkRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wdk-fixture-" + [System.Guid]::NewGuid().ToString("N"))
+$brokenProject = Join-Path $wdkRoot 'broken'
+$goodProject = Join-Path $wdkRoot 'good'
+try {
+    <#
+        A package that mirrors what a stale or partial nuget restore leaves: an Include
+        tree with no km/um headers - the shape a Windows SDK also has - so "the directory
+        exists" is true and "the paths resolve" is false.
+    #>
+    $brokenC = Join-Path $brokenProject 'packages\Microsoft.Windows.WDK.x64.10.0.26100.1\c'
+    $null = New-Item -ItemType Directory -Path (Join-Path $brokenC 'Include\10.0.26100.0\shared') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $brokenC 'Lib\10.0.26100.0') -Force
+
+    $goodC = Join-Path $goodProject 'packages\Microsoft.Windows.WDK.x64.10.0.28000.2526\c'
+    $null = New-Item -ItemType Directory -Path (Join-Path $goodC 'Include\10.0.28000.0\km') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $goodC 'Lib\10.0.28000.0') -Force
+
+    $broken = getWdkContentRoot -searchRoots @($brokenProject) -architecture x64
+    Write-Row "C2" "a nuget WDK whose Include/Lib do not resolve fails by name, and does not fall back to the machine's WDK" `
+        ((-not $broken.root) -and $broken.error -match 'Microsoft.Windows.WDK.x64.10.0.26100.1' -and $broken.error -match 'issue #15') `
+        "root='$($broken.root)' error='$($broken.error)'"
+
+    $good = getWdkContentRoot -searchRoots @($goodProject) -architecture x64
+    Write-Row "C2" "a nuget WDK that resolves is chosen, and the rule that answered is named" `
+        ($good.root -and ($good.root -eq $goodC) -and $good.rule -match 'nuget WDK package Microsoft.Windows.WDK.x64.10.0.28000.2526') `
+        "root='$($good.root)' rule='$($good.rule)'"
+
+    $sdkOnly = Test-WdkContentRoot -Root $brokenC
+    Write-Row "C2" "a root holding Include but no km/um tree is rejected: a Windows SDK is not a WDK root" `
+        ((-not $sdkOnly.valid) -and ($sdkOnly.missing -join ' ') -match 'km') `
+        "valid=$($sdkOnly.valid) missing=$($sdkOnly.missing -join '; ')"
+
+    $named = getWdkContentRoot -explicitRoot (Join-Path $brokenProject 'nope') -registryRoot $goodC
+    Write-Row "C2" "an explicitly named root that does not resolve fails by name instead of falling through to a root that does" `
+        ((-not $named.root) -and $named.error -match '-wdkContentRoot') `
+        "root='$($named.root)' error='$($named.error)'"
+}
+finally {
+    Remove-Item -Path $wdkRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Output "== C3: project identification =="
 $run = Invoke-FixtureBuild

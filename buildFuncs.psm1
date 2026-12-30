@@ -1930,6 +1930,336 @@ function publishCodeQlAnalysis {
     $results.total
 }
 
+<#
+.SYNOPSIS
+    Decide whether `cargo wdk` resolves in a project directory, and where from.
+
+.DESCRIPTION
+    The cargo path invokes `cargo wdk build`, so the wdk subcommand has to resolve. It can
+    come from two places, and they are not the same thing:
+
+      * cargo-wdk installed on PATH - an external subcommand, which cargo lists by name;
+      * a project alias mapping wdk onto something else - tests/buildtest-rust aliases wdk
+        onto `cargo run` so the C1-C9 contract test stays hermetic.
+
+    Both make `cargo wdk build` work, so both count as available. The probe is `cargo
+    --list` run in the project directory rather than a PATH lookup, because a PATH lookup
+    cannot see an alias: it would report the fixture's deliberately aliased project as
+    missing, and the caller would then install a subcommand the project had replaced or
+    refuse a build that works.
+
+    Nothing here installs anything: this decides, the caller acts.
+
+.PARAMETER projectPath
+    The directory to run `cargo --list` in. Defaults to the current directory, because an
+    alias is project configuration.
+
+.PARAMETER listOutput
+    `cargo --list` output captured by the caller, for tests. When it is given, the probe is
+    not run.
+
+.EXAMPLE
+    $status = getCargoWdkStatus -projectPath .
+    if (-not $status.available) { Install-CargoWdk ... }
+#>
+function getCargoWdkStatus {
+    param(
+        [string] $projectPath = '.',
+        [string[]] $listOutput = $null
+    )
+    $probeError = $null
+    $lines = $listOutput
+    if ($null -eq $lines) {
+        $lines = @()
+        Push-Location -LiteralPath $projectPath
+        try {
+            <#
+                2>&1 so cargo's own complaint (a bad manifest, a network error) is
+                captured with the list instead of escaping as a separate stream. When the
+                probe itself failed the caller still gets an answer - absent - and the
+                reason in probeError, so it can be reported rather than guessed at.
+            #>
+            $lines = @(& cargo --list 2>&1 | ForEach-Object { "$_" })
+            if ($LASTEXITCODE -ne 0) { $probeError = "cargo --list exited $LASTEXITCODE" }
+        }
+        catch {
+            $probeError = "cargo --list failed: $($_.Exception.Message)"
+        }
+        finally {
+            Pop-Location
+        }
+    }
+    foreach ($line in $lines) {
+        <#
+            cargo lists a command in a column: "    wdk" for an external subcommand, and
+            "    wdk                  alias: run --quiet --" for an alias. The command
+            column is the name; anything after it says which kind it is.
+        #>
+        if ($line -match '^\s{2,}wdk(\s|$)') {
+            $source = 'subcommand'
+            if ($line -match '\balias\s*:') { $source = 'alias' }
+            return [pscustomobject]@{
+                available  = $true
+                source     = $source
+                line       = $line.Trim()
+                probeError = $probeError
+            }
+        }
+    }
+    [pscustomobject]@{
+        available  = $false
+        source     = 'absent'
+        line       = ''
+        probeError = $probeError
+    }
+}
+
+<#
+.SYNOPSIS
+    Decide whether a directory is a WDK content root, and which WDK version it carries.
+
+.DESCRIPTION
+    A WDK content root is the folder a driver build's include and library paths hang off:
+    Include\<version>\{km,um,shared}, Lib\<version>\{km,um}, bin\<version>\<arch>. An
+    installed WDK has it under "%ProgramFiles(x86)%\Windows Kits\10"; a WDK restored from
+    nuget has it at Microsoft.Windows.WDK.<arch>.<version>\c.
+
+    "It is a directory" is not the test. A Windows SDK's root exists and has an Include
+    tree - the runner image's does - but no km/um headers, and no Lib tree for the WDK's
+    version; a partially restored nuget package looks the same. Either one accepted as a
+    root fails later as a missing header inside bindgen, or links against a different
+    servicing than the driver was packaged with. So the test is the versioned trees the
+    build actually reads.
+
+    Returns an object: valid, root, version, missing (what was looked for and not found).
+#>
+function Test-WdkContentRoot {
+    param([string] $Root)
+    $result = [pscustomobject]@{
+        valid   = $false
+        root    = $Root
+        version = $null
+        missing = @()
+    }
+    if ([string]::IsNullOrWhiteSpace($Root)) {
+        $result.missing += 'no path'
+        return $result
+    }
+    # a root reported with its trailing separator (WindowsSdkDir ends in one) is the same
+    # root, and the reported value should not differ from the resolved one by a slash
+    if ($Root.Length -gt 3) { $Root = $Root.TrimEnd([char]'\', [char]'/') }
+    $result.root = $Root
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        $result.missing += "'$Root' is not a directory"
+        return $result
+    }
+    $include = Join-Path -Path $Root -ChildPath 'Include'
+    if (-not (Test-Path -LiteralPath $include -PathType Container)) {
+        $result.missing += "'$include' (no Include tree)"
+        return $result
+    }
+    <#
+        An installed WDK writes Include\<version>\km and \um; a nuget package does the
+        same under its c\ mirror. A Windows SDK's Include\<version> has neither, which is
+        exactly the case that must not be mistaken for a WDK root.
+    #>
+    $versions = @(Get-ChildItem -LiteralPath $include -Directory -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -like '10.*' -and (
+                    (Test-Path -LiteralPath (Join-Path -Path $_.FullName -ChildPath 'km') -PathType Container) -or
+                    (Test-Path -LiteralPath (Join-Path -Path $_.FullName -ChildPath 'um') -PathType Container))
+            } |
+            Sort-Object -Property Name -Descending)
+    if (-not $versions.Count) {
+        $result.missing += "'$include\<version>\km|um' (a Windows SDK or a header-less tree is not a WDK root)"
+        return $result
+    }
+    # Lexical order, as getDvlExe ranks the same packages: the versions differ in the
+    # last field, which lexical order gets right for this toolchain.
+    $version = $versions[0].Name
+    $lib = Join-Path -Path (Join-Path -Path $Root -ChildPath 'Lib') -ChildPath $version
+    if (-not (Test-Path -LiteralPath $lib -PathType Container)) {
+        $result.missing += "'$lib'"
+        return $result
+    }
+    $result.valid = $true
+    $result.version = $version
+    $result
+}
+
+<#
+.SYNOPSIS
+    Find the WDK content root, and say which rule answered.
+
+.DESCRIPTION
+    wdk-build, the crate `cargo wdk` drives, resolves WDKContentRoot itself: it takes the
+    environment variable when the path is a directory, else MicrosoftKitRoot, else the
+    KitsRoot10 registry value (wdk-build-0.6.0/src/utils.rs, detect_wdk_content_root), and
+    it validates none of them beyond "is a directory". A root that exists but whose
+    Include/Lib trees do not resolve is therefore accepted there and either fails later as
+    a missing header, or resolves against a different WDK servicing than the one the
+    driver was packaged with.
+
+    That is what BuildTools issue #15 is about: a WDK restored from nuget. Its c\ folder
+    mirrors a WDK root, it is per-project rather than per-machine, and a skew between the
+    restored package and the version a build references leaves paths that look present and
+    do not resolve. So each candidate is validated here (Test-WdkContentRoot) and a nuget
+    package that does not resolve is an ERROR by name - not a reason to fall back to the
+    machine's installed WDK, which would quietly change the servicing.
+
+    Order: explicit -wdkContentRoot, the WDKContentRoot environment variable, the project's
+    nuget packages, the root the toolset's environment named, the KitsRoot10 registry
+    value. Every rule that ran is returned in tried, so a failure says what was looked for
+    and where, and a success says which rule answered.
+
+.PARAMETER explicitRoot
+    -wdkContentRoot. Wins when it validates, and is an error when it was given and does not.
+
+.PARAMETER envRoot
+    The WDKContentRoot environment variable, as the caller found it. Also an error when it
+    was set and does not validate: an environment that named a root is a deliberate answer,
+    and silently ignoring it is how a build ends up on another servicing.
+
+.PARAMETER searchRoots
+    Project directories whose nuget packages are candidates: <root>\packages and <root>
+    are both tried, as getDvlExe does.
+
+.PARAMETER toolsetRoot
+    The SDK root the toolset's own environment script reported (WindowsSdkDir).
+
+.PARAMETER registryRoot
+    The KitsRoot10 value, read by the caller, so this function stays a pure decision.
+
+.PARAMETER architecture
+    x64, arm64 or x86; a nuget package for the architecture being built is preferred over
+    another architecture's.
+
+.EXAMPLE
+    $wdk = getWdkContentRoot -searchRoots @('.') -registryRoot $kits
+    if (-not $wdk.root -and $wdk.error) { Write-Host $wdk.error }
+#>
+function getWdkContentRoot {
+    param(
+        [string] $explicitRoot = $null,
+        [string] $envRoot = $null,
+        [string[]] $searchRoots = @(),
+        [string] $toolsetRoot = $null,
+        [string] $registryRoot = $null,
+        [string] $architecture = $null
+    )
+    $tried = New-Object 'System.Collections.Generic.List[string]'
+
+    function answered {
+        param($Root, $Rule)
+        [pscustomobject]@{
+            root  = $Root
+            rule  = $Rule
+            tried = @($tried)
+            error = $null
+        }
+    }
+
+    <#
+        An explicitly named root, then the environment's: both are statements rather than
+        guesses, so both fail by name when they do not resolve instead of falling through
+        to a root the caller did not ask for.
+    #>
+    foreach ($pair in @(
+            @{ root = $explicitRoot; rule = '-wdkContentRoot' },
+            @{ root = $envRoot; rule = 'the WDKContentRoot environment variable' })) {
+        if ([string]::IsNullOrWhiteSpace($pair.root)) { continue }
+        $tried.Add("$($pair.rule) '$($pair.root)'")
+        $candidate = Test-WdkContentRoot -Root $pair.root
+        if ($candidate.valid) { return (answered $candidate.root $pair.rule) }
+        return [pscustomobject]@{
+            root  = $null
+            rule  = $null
+            tried = @($tried)
+            error = ("$($pair.rule) is '$($pair.root)', and it is not a WDK content root: it does not resolve " +
+                ($candidate.missing -join '; ') + ". Point it at the folder holding Include\<version>\km and " +
+                "Lib\<version>, or unset it so the rules below can answer.")
+        }
+    }
+
+    <#
+        The project's nuget WDK - issue #15. Packages are ranked by architecture match and
+        then newest first, as getDvlExe ranks them, and each candidate's c\ mirror is
+        validated. A package that is present and does not resolve is remembered so the
+        failure can name it rather than falling back to the machine.
+    #>
+    $brokenPackages = New-Object 'System.Collections.Generic.List[string]'
+    $sawPackage = $false
+    foreach ($root in @($searchRoots)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        foreach ($packagesDir in @((Join-Path -Path $root -ChildPath 'packages'), $root)) {
+            if (-not (Test-Path -LiteralPath $packagesDir -PathType Container)) { continue }
+            $packages = @(Get-ChildItem -LiteralPath $packagesDir -Directory -Filter 'Microsoft.Windows.WDK.*' -ErrorAction SilentlyContinue)
+            if (-not $packages.Count) { continue }
+            $sawPackage = $true
+            $ranked = @($packages | Sort-Object -Property @{
+                    # the package for the architecture being built comes first
+                    Expression = {
+                        if ($architecture -and $_.Name -match ('\.' + [regex]::Escape($architecture) + '\.')) { 0 } else { 1 }
+                    }
+                }, @{
+                    Expression = { $_.Name }
+                    Descending = $true
+                })
+            foreach ($package in $ranked) {
+                $candidateRoot = Join-Path -Path $package.FullName -ChildPath 'c'
+                $tried.Add("the nuget package '$($package.Name)' at '$candidateRoot'")
+                $candidate = Test-WdkContentRoot -Root $candidateRoot
+                if ($candidate.valid) {
+                    return (answered $candidate.root "the project's nuget WDK package $($package.Name)")
+                }
+                $brokenPackages.Add("$($package.Name) does not resolve " + ($candidate.missing -join '; '))
+            }
+        }
+    }
+
+    foreach ($pair in @(
+            @{ root = $toolsetRoot; rule = "the SDK root the toolset selected" },
+            @{ root = $registryRoot; rule = 'the KitsRoot10 registry value' })) {
+        if ([string]::IsNullOrWhiteSpace($pair.root)) { continue }
+        $tried.Add("$($pair.rule) '$($pair.root)'")
+        $candidate = Test-WdkContentRoot -Root $pair.root
+        if ($candidate.valid) { return (answered $candidate.root $pair.rule) }
+    }
+
+    if (-not $tried.Count) { $tried.Add('no candidate: no path, no environment value, no nuget package, no toolset root, no registry value') }
+
+    if ($sawPackage) {
+        <#
+            This is the issue #15 branch, and it is why the search does not stop at the
+            first package it sees: a project that restored a WDK nuget package builds
+            against that WDK, so falling back to the machine's installed WDK here would
+            change the WDK servicing without saying so.
+        #>
+        return [pscustomobject]@{
+            root  = $null
+            rule  = $null
+            tried = @($tried)
+            error = ("the project has WDK nuget package(s) that do not resolve: " + ($brokenPackages -join '; ') +
+                ". A nuget-based WDK is per-project and version-specific (BuildTools issue #15), and falling " +
+                "back to the machine's installed WDK would build against a different servicing, so this stops " +
+                "here. Restore the package so its c\Include\<version>\km and c\Lib\<version> trees exist " +
+                "(nuget restore), or pass -wdkContentRoot.")
+        }
+    }
+
+    [pscustomobject]@{
+        root  = $null
+        rule  = $null
+        tried = @($tried)
+        error = ("no WDK content root was found. Tried: " + ($tried -join '; ') +
+            ". Install the WDK, restore the project's WDK nuget package, or pass -wdkContentRoot with the " +
+            "folder holding Include\<version>\km and Lib\<version>.")
+    }
+}
+
+Export-ModuleMember -Function getCargoWdkStatus
+Export-ModuleMember -Function Test-WdkContentRoot
+Export-ModuleMember -Function getWdkContentRoot
 Export-ModuleMember -Function filterWarnings
 Export-ModuleMember -function getCodeQlCli
 Export-ModuleMember -function getCodeQlVersion

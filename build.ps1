@@ -24,6 +24,15 @@
     Specifies the Visual Studio toolset to use for the build. Valid options are:
     "EWDK", "VS2026" "VS2022", "VS2019", "VS2017", "VS2015". Default is "EWDK".
 
+    With -buildSystem cargo it is the toolchain hint. The cargo build does not use
+    this toolset's compiler (the project's rust-toolchain.toml pins that); it uses
+    the toolset to locate the components cargo does not supply - libclang for
+    bindgen, the SDK signing tools cargo-wdk signs with, and the WDK content root
+    wdk-build reads headers and libraries from. Name a toolset and the build
+    resolves those itself and reports the rule that answered each; leave it at the
+    EWDK default and the environment you launched in is used as it is, because an
+    EWDK supplies an MSBuild environment and no Visual Studio environment script.
+
 .PARAMETER projectPath
     The directory where the MSBuild project file to be built is located. Defaults to the current directory.
 
@@ -205,12 +214,13 @@
     Rust project with `cargo wdk`: -configurations maps to --profile
     (Release|Debug -> release|dev), -platforms maps to --target-arch
     (x64|ARM64 -> amd64|arm64), and -target maps to `cargo wdk build`,
-    `cargo wdk clean`, or clean-then-build. Concepts cargo does not have are
-    refused by name rather than ignored: -properties, a non-default -toolset,
-    -platforms x86|Win32, and -codeql/-dvl. The version files come from the
-    same versionfiles.ps1 the MSBuild path uses, the same three log files are
-    written, and the package cargo-wdk produces is staged into
-    bin/<configuration>/<platform>/<name>/.
+    `cargo wdk clean`, or clean-then-build. -toolset is the cargo path's
+    toolchain hint and locates the components cargo does not supply (see
+    -toolset above), so it is accepted, not refused. Concepts cargo does not
+    have are refused by name rather than ignored: -properties, -platforms
+    x86|Win32, and -codeql/-dvl. The version files come from the same
+    MSBuild path uses, the same three log files are written, and the package
+    cargo-wdk produces is staged into bin/<configuration>/<platform>/<name>/.
 
     See docs/internal/cargo-contract.md for the C1-C9 contract.
 
@@ -225,9 +235,19 @@
     The path to libclang (a directory holding libclang.dll, or the dll
     itself), for the Rust path's bindgen step. When specified it is validated
     before cargo runs, so a wrong path fails with a message naming this
-    parameter instead of as a bindgen panic. When not specified, LIBCLANG_PATH
-    is left exactly as the environment set it; docs/cargoEnv.md resolves the
-    directory from a toolset hint for a caller that has no build environment.
+    parameter instead of as a bindgen panic. When not specified, the directory
+    comes from -toolset resolution (docs/cargoEnv.md) if a toolset was named,
+    and is otherwise left exactly as the environment set it.
+
+.PARAMETER noCargoWdkInstall
+    Switch to refuse, by name, when the cargo path's `cargo wdk` subcommand is
+    absent, instead of installing it. By default the cargo path installs the
+    pinned cargo-wdk (0.2.0, the version the cargo contract was checked against)
+    with `cargo install cargo-wdk --version 0.2.0 --locked`, so a first cargo
+    build on a machine without cargo-wdk builds instead of stopping to print
+    the command a reader has to type. A project that aliases `wdk` - the way
+    tests/buildtest-rust impersonates cargo-wdk - counts as present and
+    nothing is installed.
 
 .PARAMETER help
     Switch to display detailed help for this script.
@@ -353,6 +373,8 @@ param(
     [string[]]$buildArgs=@(),
     # the path to libclang (dir or dll), validated before cargo runs.
     [string]$libclangPath=$null,
+    # refuse, by name, when 'cargo wdk' is absent instead of installing the pinned cargo-wdk.
+    [switch]$noCargoWdkInstall,
     # invoke help for this script.
     [switch]$help
 )
@@ -383,6 +405,17 @@ function exit-refused {
 }
 
 <#
+    The cargo-wdk version the cargo path installs when the wdk subcommand is absent. 0.2.0
+    is what the driver repository's workflow pins and what the C1/C8 assertions were checked
+    against; --locked installs the transitive set from that release rather than today's.
+
+    One constant, not a parameter: the framework's job is to make the cargo path work the way
+    it was validated, and a caller who wants another version can install it themselves - the
+    pinned install only runs when nothing answers.
+#>
+$cargoWdkVersion = '0.2.0'
+
+<#
     C1/C2/C9: the cargo path refuses, by name, everything it does not
     implement, before anything is resolved or built. A refused run exits
     non-zero without invoking cargo, so it can never read as a successful
@@ -396,7 +429,6 @@ function exit-refused {
 function Assert-CargoParameters {
     param(
         [string[]]$Properties,
-        [string]$Toolset,
         [string[]]$Platforms,
         [string[]]$Configurations,
         [string]$Target,
@@ -407,9 +439,13 @@ function Assert-CargoParameters {
     if (@($Properties).Count) {
         exit-refused "-properties is an MSBuild concept and is not supported with -buildSystem cargo. Use -buildArgs for cargo flags."
     }
-    if ($Toolset -ne 'EWDK') {
-        exit-refused "-toolset $Toolset is an MSBuild concept and is not supported with -buildSystem cargo. The Rust toolchain is pinned in rust/rust-toolchain.toml; if the cargo build needs a toolchain environment, docs/cargoEnv.md resolves it from a toolset hint."
-    }
+    <#
+        -toolset is deliberately NOT refused here: on the cargo path it is the toolchain
+        hint that locates libclang, the SDK signing tools and the WDK content root (see the
+        -toolset help). It selects no compiler - rust-toolchain.toml does that - so there
+        is nothing to refuse, and refusing it was the contradiction between this path and
+        the docs.
+    #>
     foreach ($p in @($Platforms)) {
         if ("$p" -notin @('x64','ARM64','all')) {
             exit-refused "-platforms $p is not supported with -buildSystem cargo: wdk-build has no $p target, and skipping it silently would report a build of nothing. Use x64, ARM64 or all."
@@ -522,7 +558,7 @@ try
         }
     }
     if ($buildSystem -eq 'cargo') {
-        Assert-CargoParameters -Properties $callerProperties -Toolset $toolset -Platforms $platforms `
+        Assert-CargoParameters -Properties $callerProperties -Platforms $platforms `
             -Configurations $configurations -Target $target -CodeQl $codeql.IsPresent `
             -Dvl $dvl.IsPresent -Libclang $libclangPath
     }
@@ -705,6 +741,57 @@ try
         }
     }
 
+    <#
+        cargo-wdk: the build invokes `cargo wdk build`, so the wdk subcommand has to
+        resolve. Two things answer it and they are not the same - cargo-wdk on PATH, or a
+        project alias (tests/buildtest-rust aliases wdk onto `cargo run` so the C1-C9
+        contract stays hermetic) - and getCargoWdkStatus reports which, because a PATH
+        lookup would call the aliased fixture missing. When neither answers, the pinned
+        cargo-wdk is installed once rather than stopping to print the command a reader has
+        to type; -noCargoWdkInstall turns that into one named failure instead.
+    #>
+    if ($buildSystem -eq 'cargo') {
+        $cargoWdk = getCargoWdkStatus -projectPath $projectPath
+        if ($cargoWdk.available) {
+            $where = 'cargo-wdk on PATH'
+            if ($cargoWdk.source -eq 'alias') { $where = "the project's alias ($($cargoWdk.line))" }
+            log "cargo-wdk: 'cargo wdk' resolves from $where"
+        }
+        elseif ($noCargoWdkInstall) {
+            exit-refused ("'cargo wdk' does not resolve in '$projectPath' and -noCargoWdkInstall was specified" +
+                $(if ($cargoWdk.probeError) { " ($($cargoWdk.probeError))" } else { "" }) +
+                ". Install it with 'cargo install cargo-wdk --version $cargoWdkVersion --locked', or drop -noCargoWdkInstall and the build will.")
+        }
+        else {
+            $installCommand = "cargo install cargo-wdk --version $cargoWdkVersion --locked"
+            log ("cargo-wdk: 'cargo wdk' does not resolve in $projectPath" +
+                $(if ($cargoWdk.probeError) { " ($($cargoWdk.probeError))" } else { "" }) +
+                "; installing the pinned cargo-wdk: $installCommand")
+            & cargo install cargo-wdk --version $cargoWdkVersion --locked
+            if ($LASTEXITCODE -ne 0) {
+                exit-refused "installing cargo-wdk $cargoWdkVersion failed with exit code $LASTEXITCODE ($installCommand). Install it by hand, or pass -noCargoWdkInstall to report a missing cargo-wdk as one named error."
+            }
+            $cargoWdk = getCargoWdkStatus -projectPath $projectPath
+            if (-not $cargoWdk.available) {
+                exit-refused ("cargo-wdk was installed and 'cargo wdk' still does not resolve in '$projectPath'" +
+                    $(if ($cargoWdk.probeError) { " ($($cargoWdk.probeError))" } else { "" }) +
+                    ". Check that $env:CARGO_HOME\bin (or ~/.cargo/bin) is on PATH.")
+            }
+            log "cargo-wdk: installed $cargoWdkVersion; 'cargo wdk' resolves from cargo-wdk on PATH"
+        }
+    }
+
+    <#
+        The cargo path's toolchain hint. EWDK is the framework's default and an EWDK is not
+        a cargo consumer - it supplies an MSBuild environment and no Visual Studio
+        environment script - so the default is not a hint. A named toolset is: the cargo
+        build resolves libclang, the SDK signing tools and the WDK content root from it,
+        once per platform, and a failure names what could not be resolved.
+    #>
+    $cargoToolsetHint = $null
+    if ($buildSystem -eq 'cargo' -and $toolset -ne 'EWDK') { $cargoToolsetHint = $toolset }
+    $cargoToolchainResolved = @{}
+
     if ($codeql -and -not $PSBoundParameters.ContainsKey('target')) {
         <#
         The CodeQL extractor only observes compilation that happens while the
@@ -827,6 +914,31 @@ try
             the per-run log paths, the exit-code and warning inspection below -
             is shared by both build systems rather than duplicated (§2.5.3).
             #>
+            <#
+                C2, and issue #15. When the caller named a toolset, the cargo build
+                resolves the three inputs cargo does not supply from it - libclang, the SDK
+                signing tools and the WDK content root - once per platform, because the
+                platform decides which nuget WDK package is preferred. Without a hint the
+                environment is used exactly as inherited, which is what CI and the hermetic
+                contract test rely on.
+            #>
+            if ($buildSystem -eq 'cargo' -and $cargoToolsetHint) {
+                if (-not $cargoToolchainResolved.ContainsKey($platform)) {
+                    $cargoEnvArgs = @{
+                        toolset      = $cargoToolsetHint
+                        projectPath  = $projectPath
+                        architecture = $(if ($platform -eq 'ARM64') { 'arm64' } else { 'x64' })
+                    }
+                    # an explicit -libclangPath wins inside cargoEnv, which validates it
+                    if ($libclangPath) { $cargoEnvArgs['libclangPath'] = $libclangPath }
+                    & "$root\cargoEnv.ps1" @cargoEnvArgs
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Output "ERROR: the cargo toolchain environment could not be resolved from -toolset $cargoToolsetHint for $platform. cargoEnv.ps1 named what it could not find; see docs/cargoEnv.md."
+                        exit 1
+                    }
+                    $cargoToolchainResolved[$platform] = $true
+                }
+            }
             if ($buildSystem -eq 'cargo') {
                 $larr = @(doCargoBuild -config $config -platform $platform -target $target `
                         -projectPath $projectPath -log $log -errlog $errlog -warnlog $warnlog `
